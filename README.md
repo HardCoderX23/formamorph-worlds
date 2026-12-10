@@ -1,0 +1,123 @@
+# formamorph-worlds
+
+[![CI](https://github.com/HardCoderX23/formamorph-worlds/actions/workflows/ci.yml/badge.svg)](https://github.com/HardCoderX23/formamorph-worlds/actions/workflows/ci.yml)
+
+An agent skill + zero-dependency CLI for building and tweaking **Formamorph** story
+worlds — the `.json` world files imported into the [Formamorph](https://formamorph.ai/)
+AI text-RPG engine (world format v3.3.0).
+
+Worlds are dense, interlinked JSON: stats with threshold descriptors, character-creation
+trait groups, nested locations with travel connections, entities, keyword-triggered
+lorebooks, placeholders, weighted opening scenes, and base64-embedded images. Hand-editing
+that file is a bug farm. This repo makes it mechanical instead:
+
+- **`fmworld` CLI** — every mutation goes through commands that validate referential
+  integrity after the change and keep a rolling `<file>.bak`.
+- **Full CRUD** for every section: create, inspect, edit, and delete nodes with automatic
+  reference cleanup (removing a stat purges trait modifiers and stat-update refs; removing
+  a location purges connections and re-parents children; and so on).
+- **ComfyUI image pipeline** — generate location backgrounds and character portraits from
+  the world's own `imageTags` (txt2img) or reference images (img2img), compress, and embed
+  as data-URLs.
+- **Schema reference** — `reference/FORMAT.md` documents world format v3.3.0, including the
+  reverse-engineered parts the public docs don't cover (descriptor percent semantics,
+  `thresholdUnit` raw/percent, trait-modifier facets, lorebook key arrays, opening weights).
+
+The CLI is the single mutation path: every command re-validates referential integrity
+after the change and keeps a rolling `<file>.bak`, so a world file can never be left
+half-broken by a tool run.
+
+## Install
+
+**As a pi agent skill** (the skill directory *is* the repo root):
+
+```bash
+git clone https://github.com/HardCoderX23/formamorph-worlds.git ~/.pi/agent/skills/formamorph-worlds
+```
+
+**As a plain CLI** (no dependencies, Node >= 18):
+
+```bash
+node tools/fmworld.mjs --help
+# or, for a global `fmworld`:
+npm install -g .
+```
+
+## Quick start
+
+```bash
+fmworld scaffold myworld.json --name "My World"
+fmworld add-stat myworld.json --where persona --id stamina --name Stamina \
+    --min 0 --max 100 --starting 50 --desc "How much runway the player has left." \
+    --descriptors "25:Running on empty;60:Steady;100:Fresh"
+fmworld add-group myworld.json --id tg-origin --name Origin --max-picks 1
+fmworld add-trait myworld.json --group tg-origin --id tr-blind --name "Blind Start" \
+    --desc "The story picks your starting point."
+fmworld set-group myworld.json tg-origin --min-picks 1
+fmworld patch myworld.json overview systemPrompt --search "TBD" --replace "..." --dry
+fmworld gen myworld.json --targets thumbnail,ent:protagonist --outdir ./imgs
+fmworld embed myworld.json --from ./imgs --map "thumbnail=thumbnail.webp,ent:protagonist=protagonist.png"
+fmworld validate myworld.json --verbose
+```
+
+## Commands
+
+| Area | Commands |
+| --- | --- |
+| Read | `validate`, `summary` (YAML), `show <selector>`, `lint`, `refs`, `diff` |
+| Create | `add-stat`, `add-group`, `add-trait`, `add-dict`, `add-entry`, `add-loc`, `add-ent`, `add-opening`, `add-update`, `add-connection`, `add-placeholder`, `add-phvalue`, `scaffold` |
+| Update | `patch` (asserting search/replace, `--dry`), `edit <sel> --set/--set-json/--unset`, `set-group` |
+| Delete | `rm <sel> [--cascade]` with reference cleanup |
+| Images | `gen` (ComfyUI), `embed` (compress + data-URLs), `pick` (reorder displayed image) |
+
+Selectors address every node type: `overview stat: loc: ent: dict: entry: trait: group:
+opening: update: conn: placeholder: phval:`.
+
+Full usage: `fmworld --help`, `SKILL.md` (agent workflow), `reference/FORMAT.md` (schema).
+
+## Image pipeline configuration
+
+```bash
+export FM_COMFY_URL=http://127.0.0.1:8188     # ComfyUI server (or --comfy per run)
+export FM_CKPT=NoobAI-XL-v1.1.safetensors     # checkpoint (or --ckpt per run)
+fmworld gen world.json --targets ent:hero --ref ent:hero=/path/ref.png --denoise 0.55
+```
+
+Precedence: CLI flags > environment variables > untracked `.env` files > defaults.
+`.env` is read from the skill root and from the current working directory (CWD wins);
+copy `.env.example` to `.env` to configure. `fmworld config` prints the resolved
+settings and where each came from.
+
+`gen` reads prompts from each node's `imageTags` unless `--prompt key=text` overrides;
+`--ref` switches a target to img2img for character likeness from a reference image.
+`embed` converts png/jpg to webp (via `cwebp`) and writes base64 data-URLs into the world;
+`embed --append` pushes onto a node's `images` array (staged variants) instead of replacing.
+
+## Development
+
+```bash
+npm test        # node --test tests/*.mjs  (no dependencies)
+```
+
+CI runs the suite on Node 20 / 22 / 24 via GitHub Actions (`.github/workflows/ci.yml`).
+
+## Repository layout
+
+```
+SKILL.md               agent skill entry point (workflow + hard rules)
+reference/FORMAT.md    world format v3.3.0 reference, incl. reverse-engineered details
+tools/fmworld.mjs      the CLI
+tests/                 node:test suite + fixtures
+.github/workflows/     CI
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+
+## Notes
+
+- This tooling is format-neutral: it moves fields and validates structure. Story content,
+  tone, and boundaries are entirely yours and your model's.
+- `statUpdates` exist in the schema but no bundled official world uses them; keep stat
+  discipline in `worldOverview.systemPrompt` and treat statUpdates as reinforcement.

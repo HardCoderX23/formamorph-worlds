@@ -1,0 +1,396 @@
+// Tests for the fmworld CLI. Run with: node --test tests/
+// Uses node:test (built in, Node >= 18). No dependencies.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const CLI = join(HERE, "..", "tools", "fmworld.mjs");
+const FIXTURES = join(HERE, "fixtures");
+
+function run(...args) {
+  const r = spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+
+function tmpWorld(name = "Test World") {
+  const dir = mkdtempSync(join(tmpdir(), "fmw-"));
+  const file = join(dir, "world.json");
+  const r = run("scaffold", file, "--name", name);
+  assert.equal(r.code, 0, "scaffold failed: " + r.err);
+  return { dir, file, w: () => JSON.parse(readFileSync(file, "utf8")) };
+}
+
+function writeWorld(file, obj) {
+  writeFileSync(file, JSON.stringify(obj, null, 2));
+}
+
+test("scaffold produces a world that validates", () => {
+  const { file, w } = tmpWorld();
+  const r = run("validate", file);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(w().version, "3.3.0");
+  assert.equal(w().locations.filter((l) => l.isStarting).length, 1);
+  assert.equal(w().entities.filter((e) => e.customPersona).length, 1);
+});
+
+test("summary renders YAML with the world name", () => {
+  const { file } = tmpWorld("Summary World");
+  const r = run("summary", file);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^world: "Summary World"$/m);
+});
+
+test("show prints a node with media stripped", () => {
+  const { file, w } = tmpWorld();
+  const data = w();
+  data.worldOverview.thumbnail = "data:image/webp;base64,AAAA";
+  writeWorld(file, data);
+  const r = run("show", file, "overview");
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /<media/);
+  assert.doesNotMatch(r.out, /AAAA/);
+});
+
+test("show on unknown selector fails", () => {
+  const { file } = tmpWorld();
+  const r = run("show", file, "stat:nope");
+  assert.equal(r.code, 1);
+});
+
+test("validate catches duplicate ids", () => {
+  const { file, w } = tmpWorld();
+  const data = w();
+  data.locations.push({ ...data.locations[0], name: "Dupe" });
+  writeWorld(file, data);
+  const r = run("validate", file);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /duplicate ids/);
+});
+
+test("validate catches non-ascending descriptor thresholds", () => {
+  const { file, w } = tmpWorld();
+  const data = w();
+  const p = data.entities.find((e) => e.customPersona);
+  p.stats.push({
+    id: "bad", name: "Bad", type: "number", description: "", min: 0, max: 100,
+    value: 0, starting: 0, regen: 0, thresholdUnit: "percent",
+    descriptors: [
+      { id: "b1", threshold: 80, description: "a" },
+      { id: "b2", threshold: 20, description: "b" },
+    ],
+  });
+  writeWorld(file, data);
+  const r = run("validate", file);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /not ascending/);
+});
+
+test("validate catches dangling connection and parentId refs", () => {
+  const { file, w } = tmpWorld();
+  const data = w();
+  data.connections.push({ id: "c1", a: "loc-start", b: "loc-ghost", aToB: { hint: "" }, bToA: { hint: "" } });
+  data.locations[0].parentId = "loc-ghost";
+  writeWorld(file, data);
+  const r = run("validate", file);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /loc-ghost/);
+});
+
+test("validate allows several starting locations but rejects zero", () => {
+  const { file, w } = tmpWorld();
+  const data = w();
+  data.locations.push({ id: "loc-2", name: "Two", isStarting: true, canvasPosition: { x: 0, y: 0 } });
+  writeWorld(file, data);
+  const ok = run("validate", file);
+  assert.equal(ok.code, 0, ok.err);
+  assert.match(ok.out, /starting locations/);
+  const none = w();
+  none.locations.forEach((l) => { l.isStarting = false; });
+  writeWorld(file, none);
+  const bad = run("validate", file);
+  assert.equal(bad.code, 1);
+  assert.match(bad.err, /no starting location/);
+});
+
+test("add-stat then show round-trips", () => {
+  const { file, w } = tmpWorld();
+  const r = run("add-stat", file, "--where", "persona", "--id", "luck", "--name", "Luck",
+    "--min", "0", "--max", "100", "--starting", "50", "--desc", "fortune",
+    "--descriptors", "25:low;75:high;100:maximum");
+  assert.equal(r.code, 0, r.err);
+  const s = w().entities.find((e) => e.customPersona).stats.find((s) => s.id === "luck");
+  assert.equal(s.starting, 50);
+  assert.equal(s.descriptors.length, 3);
+  const show = run("show", file, "stat:luck");
+  assert.match(show.out, /"name": "Luck"/);
+  assert.equal(run("validate", file).code, 0);
+});
+
+test("edit sets, unset, and set-json fields", () => {
+  const { file, w } = tmpWorld();
+  run("add-ent", file, "--id", "npc", "--name", "NPC", "--type", "Person");
+  let r = run("edit", file, "ent:npc", "--set", "aliases=a,b", "--set-json", 'stats=[]', "--set", "hidden=true");
+  assert.equal(r.code, 0, r.err);
+  let n = w().entities.find((e) => e.id === "npc");
+  assert.deepEqual(n.aliases, "a,b"); // plain string (JSON.parse of "a,b" fails)
+  assert.deepEqual(n.stats, []);
+  assert.equal(n.hidden, true);
+  r = run("edit", file, "ent:npc", "--set-json", 'aliases=["a","b"]', "--unset", "hidden");
+  assert.equal(r.code, 0, r.err);
+  n = w().entities.find((e) => e.id === "npc");
+  assert.deepEqual(n.aliases, ["a", "b"]);
+  assert.equal("hidden" in n, false);
+  assert.equal(run("validate", file).code, 0);
+});
+
+test("patch --dry leaves the file untouched; real patch applies", () => {
+  const { file, w } = tmpWorld();
+  run("add-opening", file, "--id", "op", "--kind", "narration", "--text", "alpha beta alpha gamma", "--weight", "2");
+  const before = readFileSync(file, "utf8");
+  const dry = run("patch", file, "opening:op", "text", "--search", "gamma", "--replace", "GAMMA", "--dry");
+  assert.equal(dry.code, 0, dry.err);
+  assert.equal(readFileSync(file, "utf8"), before, "dry run must not write");
+  const real = run("patch", file, "opening:op", "text", "--search", "alpha beta", "--replace", "ALPHA beta");
+  assert.equal(real.code, 0, real.err);
+  assert.match(w().worldOverview.openings[0].text, /^ALPHA beta/);
+});
+
+test("patch refuses ambiguous search strings", () => {
+  const { file } = tmpWorld();
+  run("add-opening", file, "--id", "op", "--kind", "narration", "--text", "alpha beta alpha", "--weight", "1");
+  const r = run("patch", file, "opening:op", "text", "--search", "alpha", "--replace", "X");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /not unique/);
+});
+
+test("rm stat cleans trait modifiers and statUpdates refs", () => {
+  const { file, w } = tmpWorld();
+  run("add-group", file, "--id", "g1", "--name", "G1");
+  run("add-stat", file, "--where", "persona", "--id", "tmpstat", "--name", "Tmp", "--min", "0", "--max", "10", "--starting", "0", "--desc", "t");
+  run("add-trait", file, "--group", "g1", "--id", "t1", "--name", "T1", "--mods", "tmpstat:value:5");
+  run("add-update", file, "--id", "u1", "--name", "U1", "--prompt", "p", "--stats", "Tmp");
+  const r = run("rm", file, "stat:tmpstat");
+  assert.equal(r.code, 0, r.err);
+  const data = w();
+  const p = data.entities.find((e) => e.customPersona);
+  assert.deepEqual(p.traits.find((t) => t.id === "t1").modifiers, []);
+  assert.deepEqual(data.statUpdates.find((s) => s.id === "u1").stats, []);
+  assert.equal(p.stats.some((s) => s.id === "tmpstat"), false);
+});
+
+test("rm location cleans connections and re-parents children", () => {
+  const { file, w } = tmpWorld();
+  run("add-loc", file, "--id", "a", "--name", "A", "--parent", "loc-start");
+  run("add-loc", file, "--id", "b", "--name", "B", "--parent", "a");
+  run("add-connection", file, "--a", "loc-start", "--b", "a", "--id", "c1");
+  const r = run("rm", file, "loc:a");
+  assert.equal(r.code, 0, r.err);
+  const data = w();
+  assert.equal(data.connections.some((c) => c.a === "a" || c.b === "a"), false);
+  assert.equal(data.locations.find((l) => l.id === "b").parentId, "loc-start");
+});
+
+test("rm opening cleans its weight", () => {
+  const { file, w } = tmpWorld();
+  run("add-opening", file, "--id", "op", "--kind", "action", "--text", "x", "--weight", "4");
+  const r = run("rm", file, "opening:op");
+  assert.equal(r.code, 0, r.err);
+  assert.equal("op" in w().worldOverview.openingWeights, false);
+});
+
+test("rm refuses starting location, persona, and un-cascaded groups", () => {
+  const { file } = tmpWorld();
+  assert.equal(run("rm", file, "loc:loc-start").code, 1);
+  assert.equal(run("rm", file, "ent:pc-player").code, 1);
+  run("add-group", file, "--id", "g", "--name", "G");
+  run("add-trait", file, "--group", "g", "--id", "t", "--name", "T");
+  const noCascade = run("rm", file, "group:g");
+  assert.equal(noCascade.code, 1);
+  assert.match(noCascade.err, /--cascade/);
+  assert.equal(run("rm", file, "group:g", "--cascade").code, 0);
+});
+
+test("group min-picks can be tightened after traits exist", () => {
+  const { file, w } = tmpWorld();
+  const r1 = run("add-group", file, "--id", "g", "--name", "G");
+  assert.equal(r1.code, 0, r1.err); // minPicks defaults to 0 so this validates
+  run("add-trait", file, "--group", "g", "--id", "t", "--name", "T", "--default");
+  const r2 = run("set-group", file, "g", "--min-picks", "1");
+  assert.equal(r2.code, 0, r2.err);
+  assert.equal(w().entities.find((e) => e.customPersona).traitGroups.find((g) => g.id === "g").minPicks, 1);
+});
+
+test("embed wires webp data-URLs into thumbnail and entity", () => {
+  const { file, w } = tmpWorld();
+  const r = run("embed", file, "--from", FIXTURES, "--map", "thumbnail=tiny.webp,ent:pc-player=tiny.webp");
+  assert.equal(r.code, 0, r.err);
+  const data = w();
+  assert.match(data.worldOverview.thumbnail, /^data:image\/webp;base64,/);
+  assert.match(data.entities.find((e) => e.id === "pc-player").images[0].data, /^data:image\/webp;base64,/);
+  assert.equal(run("validate", file).code, 0);
+});
+
+test("embed --append adds to the images array instead of replacing", () => {
+  const { file, w } = tmpWorld();
+  run("embed", file, "--from", FIXTURES, "--map", "ent:pc-player=tiny.webp");
+  run("embed", file, "--from", FIXTURES, "--map", "ent:pc-player=tiny.webp", "--append");
+  assert.equal(w().entities.find((e) => e.id === "pc-player").images.length, 2);
+  assert.equal(run("validate", file).code, 0);
+});
+
+test("embed converts png to webp when cwebp is available", (t) => {
+  const probe = spawnSync("cwebp", ["-version"], { encoding: "utf8" });
+  if (probe.status !== 0) return t.skip("cwebp not installed");
+  const { file, w } = tmpWorld();
+  // 1x1 png
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+  const dir = mkdtempSync(join(tmpdir(), "fmw-png-"));
+  writeFileSync(join(dir, "one.png"), png);
+  const r = run("embed", file, "--from", dir, "--map", "thumbnail=one.png");
+  assert.equal(r.code, 0, r.err);
+  assert.match(w().worldOverview.thumbnail, /^data:image\/webp;base64,/);
+});
+
+test("placeholder and connection lifecycle", () => {
+  const { file, w } = tmpWorld();
+  run("add-placeholder", file, "--id", "ph", "--name", "PH");
+  run("add-phvalue", file, "--ph", "ph", "--text", "value one");
+  const vid = w().placeholders.find((p) => p.id === "ph").values[0].id;
+  assert.equal(run("rm", file, "phval:" + vid).code, 0);
+  assert.equal(w().placeholders.find((p) => p.id === "ph").values.length, 0);
+  run("add-loc", file, "--id", "x", "--name", "X");
+  run("add-connection", file, "--a", "loc-start", "--b", "x", "--id", "cx");
+  assert.equal(run("rm", file, "conn:cx").code, 0);
+  assert.equal(w().connections.length, 0);
+  assert.equal(run("rm", file, "placeholder:ph").code, 0);
+});
+
+test(".env in cwd is read and config reports sources", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fmw-env-"));
+  writeFileSync(join(dir, ".env"), '# comment\nexport FM_COMFY_URL="http://env.test:1234"\nFM_CKPT=TestCkpt.safetensors\n');
+  const r = spawnSync(process.execPath, [CLI, "config"], { cwd: dir, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /comfy\s+http:\/\/env\.test:1234\s+\(\.env\)/);
+  assert.match(r.stdout, /ckpt\s+TestCkpt\.safetensors\s+\(\.env\)/);
+  assert.match(r.stdout, new RegExp("dotenv\\s+[^\\n]*" + dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "/\\.env"));
+});
+
+test("real environment variables override .env", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fmw-env2-"));
+  writeFileSync(join(dir, ".env"), "FM_COMFY_URL=http://env.test:1234\n");
+  const r = spawnSync(process.execPath, [CLI, "config"], {
+    cwd: dir, encoding: "utf8",
+    env: { ...process.env, FM_COMFY_URL: "http://real.test:9999" },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /comfy\s+http:\/\/real\.test:9999\s+\(environment\)/);
+});
+
+test("config reports non-env settings as default and lists dotenv sources", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fmw-env3-"));
+  const r = spawnSync(process.execPath, [CLI, "config"], { cwd: dir, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /comfy\s+\S+\s+\((default|\.env|environment)\)/);
+  assert.match(r.stdout, /steps\s+30\s+\(default\)/);
+  assert.match(r.stdout, /cfg\s+5\s+\(default\)/);
+  assert.match(r.stdout, /dotenv\s+/);
+});
+
+test("pick reorders images so the chosen index displays", () => {
+  const { file, w } = tmpWorld();
+  run("embed", file, "--from", FIXTURES, "--map", "ent:pc-player=tiny.webp");
+  run("embed", file, "--from", FIXTURES, "--map", "ent:pc-player=tiny2.webp", "--append");
+  const a = "data:image/webp;base64," + readFileSync(join(FIXTURES, "tiny.webp")).toString("base64");
+  const b = "data:image/webp;base64," + readFileSync(join(FIXTURES, "tiny2.webp")).toString("base64");
+  assert.equal(w().entities.find((e) => e.id === "pc-player").images[0].data, a);
+  run("pick", file, "ent:pc-player", "1");
+  assert.equal(w().entities.find((e) => e.id === "pc-player").images[0].data, b);
+  assert.equal(w().entities.find((e) => e.id === "pc-player").images[1].data, a);
+});
+
+test("lint flags thin structure without failing", () => {
+  const { file } = tmpWorld();
+  run("add-stat", file, "--where", "persona", "--id", "bare", "--name", "Bare", "--desc", "x");
+  run("add-placeholder", file, "--id", "ph2", "--name", "Thin");
+  run("add-phvalue", file, "--ph", "ph2", "--text", "only one");
+  const r = run("lint", file);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /stat bare has no descriptors/);
+  assert.match(r.out, /placeholder ph2 has <3 values/);
+  assert.equal(run("lint", file, "--strict").code, 1);
+});
+
+test("lint flags alias shapes and unused placeholders", () => {
+  const { file } = tmpWorld();
+  run("add-ent", file, "--id", "n2", "--name", "Gate Guard", "--aliases", "the gate guard,best friend");
+  run("add-placeholder", file, "--id", "phx", "--name", "Unused Thing");
+  for (const t of ["a", "b", "c"]) run("add-phvalue", file, "--ph", "phx", "--text", t);
+  const r = run("lint", file);
+  assert.match(r.out, /alias-leading-article on n2/);
+  assert.match(r.out, /all-lowercase with no capitalized twin/);
+  assert.match(r.out, /placeholder phx .*defined but never used/);
+  run("place", file, "ent:n2", "--at", "loc-start");
+  run("edit", file, "ent:n2", "--set", "playerDescription=mentions Unused Thing near the gate");
+  const r2 = run("lint", file);
+  assert.doesNotMatch(r2.out, /defined but never used/);
+});
+
+test("place assigns and removes entity placement; lint mirrors app rules", () => {
+  const { file, w } = tmpWorld();
+  run("add-ent", file, "--id", "npc", "--name", "NPC");
+  let r = run("lint", file);
+  assert.match(r.out, /entity npc .*placed in no location/);
+  assert.match(r.out, /info: location loc-start/);
+  run("place", file, "ent:npc", "--at", "loc-start");
+  assert.deepEqual(w().locations[0].entities, ["npc"]);
+  r = run("lint", file);
+  assert.doesNotMatch(r.out, /placed in no location/);
+  run("place", file, "ent:npc", "--remove");
+  assert.equal((w().locations[0].entities || []).length, 0);
+  assert.match(run("lint", file).out, /placed in no location/);
+});
+
+test("refs reports inbound references", () => {
+  const { file } = tmpWorld();
+  run("add-stat", file, "--where", "persona", "--id", "refstat", "--name", "Ref", "--desc", "x", "--descriptors", "50:x");
+  run("add-group", file, "--id", "rg", "--name", "RG");
+  run("add-trait", file, "--group", "rg", "--id", "rt", "--name", "RT", "--mods", "refstat:value:5");
+  run("add-update", file, "--id", "ru", "--name", "RU", "--prompt", "p", "--stats", "Ref");
+  const r = run("refs", file, "stat:refstat");
+  assert.match(r.out, /trait rt modifier \(value 5\)/);
+  assert.match(r.out, /statUpdate ru/);
+  assert.match(run("refs", file, "loc:loc-start").out, /no inbound references/);
+});
+
+test("diff reports added/removed/changed nodes and media", () => {
+  const { file, dir } = tmpWorld();
+  run("embed", file, "--from", FIXTURES, "--map", "thumbnail=tiny.webp");
+  const other = join(dir, "other.json");
+  const w = JSON.parse(readFileSync(file, "utf8"));
+  w.stats.push({ id: "newstat", name: "New", type: "number", description: "", min: 0, max: 10, value: 0, starting: 0, regen: 0, thresholdUnit: "percent", descriptors: [] });
+  w.worldOverview.name = "Renamed World";
+  writeFileSync(other, JSON.stringify(w));
+  let r = run("diff", file, other);
+  assert.match(r.out, /\+ stat newstat/);
+  assert.match(r.out, /~ worldOverview: name changed/);
+  const w2 = JSON.parse(readFileSync(other, "utf8"));
+  w2.worldOverview.name = "Test World";
+  w2.worldOverview.thumbnail = "data:image/webp;base64," + readFileSync(join(FIXTURES, "tiny2.webp")).toString("base64");
+  writeFileSync(other, JSON.stringify(w2));
+  r = run("diff", file, other);
+  assert.doesNotMatch(r.out, /name changed/);
+  assert.match(r.out, /~ worldOverview: thumbnail media/);
+  assert.match(run("diff", file, file).out, /no differences/);
+});
+
+test("add-loc rejects dangling parent at validation time", () => {
+  const { file } = tmpWorld();
+  const r = run("add-loc", file, "--id", "orphan", "--name", "Orphan", "--parent", "ghost");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /parentId/);
+});

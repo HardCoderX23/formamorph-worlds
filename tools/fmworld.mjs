@@ -1,0 +1,1016 @@
+#!/usr/bin/env node
+// fmworld — CLI for building and tweaking Formamorph (v3.3.0) world files.
+// Single world JSON is the source of truth; every mutating command validates
+// referential integrity after the change and keeps a rolling <file>.bak.
+// See ../reference/FORMAT.md for the schema and ../SKILL.md for usage.
+
+import { readFileSync, writeFileSync, existsSync, copyFileSync, mkdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// ---------- helpers ----------
+
+const die = (msg) => { console.error("error: " + msg); process.exit(1); };
+
+function parseArgs(argv) {
+  const pos = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const key = a.slice(2);
+      if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) {
+        (flags[key] ||= []).push(argv[++i]);
+      } else flags[key] = true;
+    } else pos.push(a);
+  }
+  return { pos, flags };
+}
+const f1 = (flags, k) => (flags[k] === true ? true : Array.isArray(flags[k]) ? flags[k][0] : undefined);
+
+function loadWorld(path) {
+  if (!existsSync(path)) die("no such file: " + path);
+  try { return JSON.parse(readFileSync(path, "utf8")); }
+  catch (e) { die("invalid JSON in " + path + ": " + e.message); }
+}
+
+function saveWorld(path, w, { backup = true } = {}) {
+  if (backup && existsSync(path)) copyFileSync(path, path + ".bak");
+  writeFileSync(path, JSON.stringify(w, null, 2) + "\n");
+}
+
+const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+const uuid = () => crypto.randomUUID();
+
+function personaOf(w) {
+  const p = (w.entities || []).find((e) => e.customPersona);
+  if (!p) die("world has no customPersona entity");
+  return p;
+}
+
+function allStats(w) {
+  const p = (w.entities || []).find((e) => e.customPersona);
+  return [...(w.stats || []), ...(p?.stats || [])];
+}
+
+// media-stripped deep copy for display
+function stripMedia(o, kb = (s) => `<media ~${Math.round(s.length / 1024)} KB>`) {
+  if (typeof o === "string") return o.startsWith("data:") ? kb(o) : o;
+  if (Array.isArray(o)) return o.map((v) => stripMedia(v, kb));
+  if (o && typeof o === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(o)) out[k] = stripMedia(v, kb);
+    return out;
+  }
+  return o;
+}
+
+// ---------- selector grammar ----------
+// stat:<id> loc:<id> ent:<id> dict:<id> entry:<id> trait:<id> group:<id> opening:<id> update:<id> overview
+function resolve(w, sel) {
+  const [kind, id] = sel.split(":");
+  const p = (w.entities || []).find((e) => e.customPersona);
+  switch (kind) {
+    case "overview": return w.worldOverview;
+    case "stat": {
+      const inP = (p?.stats || []).find((s) => s.id === id);
+      return inP || (w.stats || []).find((s) => s.id === id) || die(`no stat ${id}`);
+    }
+    case "loc": return (w.locations || []).find((l) => l.id === id) || die(`no location ${id}`);
+    case "ent": return (w.entities || []).find((e) => e.id === id) || die(`no entity ${id}`);
+    case "dict": return (w.dictionaries || []).find((d) => d.id === id) || die(`no dictionary ${id}`);
+    case "entry": {
+      for (const d of w.dictionaries || []) {
+        const e = (d.entries || []).find((e) => e.id === id);
+        if (e) return e;
+      }
+      die(`no dict entry ${id}`);
+    }
+    case "trait": return (p?.traits || []).find((t) => t.id === id) || die(`no trait ${id}`);
+    case "group": return (p?.traitGroups || []).find((g) => g.id === id) || die(`no trait group ${id}`);
+    case "opening": return (w.worldOverview.openings || []).find((o) => o.id === id) || die(`no opening ${id}`);
+    case "update": return (w.statUpdates || []).find((s) => s.id === id) || die(`no statUpdate ${id}`);
+    case "conn": return (w.connections || []).find((c) => c.id === id) || die(`no connection ${id}`);
+    case "placeholder": return (w.placeholders || []).find((p) => p.id === id) || die(`no placeholder ${id}`);
+    case "phval": {
+      for (const p of w.placeholders || []) {
+        const v = (p.values || []).find((v) => v.id === id);
+        if (v) return v;
+      }
+      die(`no placeholder value ${id}`);
+    }
+    default: die(`unknown selector kind: ${kind}`);
+  }
+}
+
+// ---------- validation ----------
+
+function validate(w, { verbose = false } = {}) {
+  const errs = [], warns = [];
+  const ids = [];
+  const collect = (arr, label) => (arr || []).forEach((x) => {
+    if (!x.id) errs.push(`missing id: ${label}`); else ids.push(x.id);
+  });
+  collect(w.stats, "stat"); collect(w.locations, "location"); collect(w.connections, "connection");
+  collect(w.entities, "entity"); collect(w.traits, "trait"); collect(w.traitGroups, "traitGroup");
+  collect(w.statUpdates, "statUpdate"); collect(w.dictionaries, "dictionary");
+  collect((w.dictionaries || []).flatMap((d) => d.entries || []), "dictEntry");
+  collect(w.placeholders, "placeholder");
+  collect((w.placeholders || []).flatMap((p) => p.values || []), "placeholderValue");
+  collect(w.worldOverview.openings, "opening");
+  const dupes = ids.filter((v, i) => ids.indexOf(v) !== i);
+  if (dupes.length) errs.push("duplicate ids: " + [...new Set(dupes)].join(", "));
+
+  if (!w.version) warns.push("no version field (treated as legacy on import)");
+  if (!w.worldOverview?.name) errs.push("worldOverview.name missing");
+
+  const locIds = new Set((w.locations || []).map((l) => l.id));
+  const entIds = new Set((w.entities || []).map((e) => e.id));
+  for (const l of w.locations || []) {
+    for (const id of l.entities || []) if (!entIds.has(id)) errs.push(`location ${l.id}: entities list references unknown entity ${id}`);
+  }
+  for (const c of w.connections || []) {
+    if (!locIds.has(c.a)) errs.push(`connection ${c.id}: a=${c.a} is not a location`);
+    if (!locIds.has(c.b)) errs.push(`connection ${c.id}: b=${c.b} is not a location`);
+  }
+  for (const l of w.locations || []) if (l.parentId && !locIds.has(l.parentId)) errs.push(`location ${l.id}: bad parentId ${l.parentId}`);
+  const starts = (w.locations || []).filter((l) => l.isStarting);
+  if (starts.length === 0) errs.push("no starting location (exactly one location should carry isStarting)");
+  else if (starts.length > 1) warns.push(`${starts.length} starting locations (the app picks one at random — legal, but check intent)`);
+
+  const personas = (w.entities || []).filter((e) => e.customPersona);
+  if (personas.length !== 1) errs.push(`customPersona count = ${personas.length} (want exactly 1)`);
+  const p = personas[0];
+  if (p) {
+    const statIds = new Set((p.stats || []).map((s) => s.id));
+    const tgIds = new Set((p.traitGroups || []).map((g) => g.id));
+    for (const t of p.traits || []) {
+      if (!tgIds.has(t.groupId)) errs.push(`trait ${t.id}: groupId ${t.groupId} not in persona traitGroups`);
+      for (const m of t.modifiers || []) {
+        if (!statIds.has(m.statId)) errs.push(`trait ${t.id}: modifier statId ${m.statId} not a persona stat`);
+        if (!["value", "max", "regen", "starting", "min"].includes(m.facet)) errs.push(`trait ${t.id}: unknown modifier facet ${m.facet}`);
+      }
+    }
+    for (const g of p.traitGroups || []) {
+      const n = (p.traits || []).filter((t) => t.groupId === g.id).length;
+      if (n < (g.minPicks ?? 0)) errs.push(`trait group ${g.id}: ${n} traits < minPicks ${g.minPicks}`);
+      if (g.minPicks === 1 && !(p.traits || []).some((t) => t.groupId === g.id && t.isDefault)) warns.push(`trait group ${g.id}: no isDefault trait (player must pick)`);
+    }
+  }
+
+  const statNames = new Set(allStats(w).map((s) => s.name));
+  for (const su of w.statUpdates || []) for (const n of su.stats || []) if (!statNames.has(n)) errs.push(`statUpdate ${su.id}: unknown stat name "${n}"`);
+
+  for (const s of allStats(w)) {
+    if (s.starting < s.min || s.starting > s.max) errs.push(`stat ${s.id}: starting ${s.starting} outside [${s.min}, ${s.max}]`);
+    if (s.value < s.min || s.value > s.max) errs.push(`stat ${s.id}: value ${s.value} outside [${s.min}, ${s.max}]`);
+    const th = (s.descriptors || []).map((d) => d.threshold);
+    if (th.some((v, i) => i > 0 && v <= th[i - 1])) errs.push(`stat ${s.id}: descriptor thresholds not ascending`);
+    if (s.value !== s.starting) warns.push(`stat ${s.id}: value != starting`);
+    if (s.thresholdUnit && !["raw", "percent"].includes(s.thresholdUnit)) errs.push(`stat ${s.id}: thresholdUnit must be raw|percent`);
+    // coverage: every value in [min,max] should map to a band (first threshold >= percent)
+    if (th.length) {
+      const top = Math.max(...th);
+      if (top < 100 && s.thresholdUnit !== "raw") warns.push(`stat ${s.id}: top threshold ${top} < 100 (values above it get no descriptor)`);
+    }
+  }
+
+  const opIds = new Set((w.worldOverview.openings || []).map((o) => o.id));
+  const ow = w.worldOverview.openingWeights || {};
+  for (const k of Object.keys(ow)) if (!opIds.has(k)) errs.push(`openingWeights: unknown opening ${k}`);
+  for (const o of w.worldOverview.openings || []) {
+    if (!(o.id in ow)) errs.push(`opening ${o.id}: missing weight`);
+    if (o.kind && !["action", "narration"].includes(o.kind)) errs.push(`opening ${o.id}: kind must be action|narration`);
+  }
+
+  const mediaOk = (u) => typeof u === "string" && /^data:image\/(webp|png|jpeg);base64,/.test(u);
+  if (w.worldOverview.thumbnail != null && !mediaOk(w.worldOverview.thumbnail)) errs.push("worldOverview.thumbnail is not a data:image URL");
+  for (const l of w.locations || []) for (const im of l.images || []) if (!mediaOk(im.data)) errs.push(`location ${l.id}: image is not a data:image URL`);
+  for (const e of w.entities || []) for (const im of e.images || []) if (!mediaOk(im.data)) errs.push(`entity ${e.id}: image is not a data:image URL`);
+
+  for (const d of w.dictionaries || []) for (const e of d.entries || []) {
+    if (e.key !== undefined && !Array.isArray(e.key)) errs.push(`dict entry ${e.id}: key must be an array of strings`);
+    if (!e.key?.length && !e.constant) errs.push(`dict entry ${e.id} is inert: no keys and not constant, so it can never fire`);
+    if (e.position && !["before", "after"].includes(e.position)) errs.push(`dict entry ${e.id}: position must be before|after`);
+  }
+
+  if (verbose) {
+    console.log(`stats: ${(w.stats || []).length} world + ${(p?.stats || []).length} persona`);
+    console.log(`locations: ${(w.locations || []).length} | entities: ${(w.entities || []).length} | connections: ${(w.connections || []).length}`);
+    console.log(`dictionaries: ${(w.dictionaries || []).length} (${(w.dictionaries || []).map((d) => (d.entries || []).length).join("+")} entries)`);
+    console.log(`placeholders: ${(w.placeholders || []).length} | openings: ${(w.worldOverview.openings || []).length} | statUpdates: ${(w.statUpdates || []).length}`);
+    const nImg = (w.locations || []).filter((l) => l.images?.length).length + (w.entities || []).filter((e) => e.images?.length).length + (w.worldOverview.thumbnail ? 1 : 0);
+    console.log(`embedded media: ${nImg}`);
+  }
+  return { errs, warns };
+}
+
+// ---------- YAML summary ----------
+
+const yq = (v) => (typeof v === "string" ? JSON.stringify(v) : v === null || v === undefined ? "null" : String(v));
+function yaml(obj, indent = 0) {
+  const pad = "  ".repeat(indent);
+  let out = "";
+  if (Array.isArray(obj)) {
+    for (const v of obj) {
+      if (v && typeof v === "object") { out += pad + "-\n" + yaml(v, indent + 1); }
+      else out += pad + "- " + yq(v) + "\n";
+    }
+    return out;
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (v && typeof v === "object") out += `${pad}${k}:\n` + yaml(v, indent + 1);
+    else out += `${pad}${k}: ${yq(v)}\n`;
+  }
+  return out;
+}
+
+function summary(w) {
+  const p = (w.entities || []).find((e) => e.customPersona);
+  const s = {
+    world: w.worldOverview.name,
+    version: w.version,
+    author: w.worldOverview.author || null,
+    tags: w.worldOverview.tags || [],
+    stats: {
+      world: (w.stats || []).map((x) => `${x.name} [${x.min}-${x.max}] start=${x.starting}${x.hidden ? " (hidden)" : ""} (${(x.descriptors || []).length} descriptors)`),
+      persona: (p?.stats || []).map((x) => `${x.name} [${x.min}-${x.max}] start=${x.starting}${x.hidden ? " (hidden)" : ""} (${(x.descriptors || []).length} descriptors)`),
+    },
+    creation: (p?.traitGroups || []).map((g) => `${g.name} (${(p.traits || []).filter((t) => t.groupId === g.id).map((t) => t.name).join(" / ")})`),
+    locations: (w.locations || []).map((l) => `${l.name}${l.parentId ? " (under " + (w.locations.find((x) => x.id === l.parentId)?.name || l.parentId) + ")" : ""}${l.isStarting ? " [start]" : ""}${l.images?.length ? " [img]" : ""}`),
+    entities: (w.entities || []).map((e) => `${e.name}${e.customPersona ? " [player]" : ""}${e.images?.length ? " [img]" : ""}`),
+    dictionaries: (w.dictionaries || []).map((d) => `${d.name}: ${(d.entries || []).filter((e) => e.constant).length} constant + ${(d.entries || []).filter((e) => !e.constant).length} keyed`),
+    placeholders: (w.placeholders || []).map((x) => `${x.name} (${(x.values || []).length})`),
+    openings: (w.worldOverview.openings || []).map((o) => `${o.id} [${o.kind}] w=${w.worldOverview.openingWeights?.[o.id]}`),
+    statUpdates: (w.statUpdates || []).map((x) => x.id),
+    media: {
+      thumbnail: !!w.worldOverview.thumbnail,
+      locations: (w.locations || []).filter((l) => l.images?.length).length,
+      entities: (w.entities || []).filter((e) => e.images?.length).length,
+    },
+  };
+  process.stdout.write(yaml(s));
+}
+
+// ---------- .env loading ----------
+// Untracked .env files may live in the skill root and/or the current working
+// directory. Precedence: CLI flags > real environment variables > .env (CWD wins
+// over skill root) > built-in defaults. See .env.example.
+
+function parseEnv(text) {
+  const out = {};
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq === -1) continue;
+    let k = line.slice(0, eq).trim();
+    let v = line.slice(eq + 1).trim();
+    if (k.startsWith("export ")) k = k.slice(7).trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    out[k] = v;
+  }
+  return out;
+}
+
+const SKILL_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const DOTENV_FILES = [join(SKILL_ROOT, ".env"), join(process.cwd(), ".env")];
+const DOTENV = {};
+const DOTENV_LOADED = [];
+for (const f of DOTENV_FILES) {
+  if (existsSync(f)) {
+    Object.assign(DOTENV, parseEnv(readFileSync(f, "utf8")));
+    DOTENV_LOADED.push(f);
+  }
+}
+
+// ---------- ComfyUI image pipeline ----------
+
+const DEF = {
+  comfy: process.env.FM_COMFY_URL || "http://127.0.0.1:8188",
+  ckpt: process.env.FM_CKPT || "NoobAI-XL-v1.1.safetensors",
+  steps: 30, cfg: 5, sampler: "dpmpp_2m",
+  neg: "text, watermark, logo, signature, blurry, bad anatomy, extra fingers, deformed, lowres, 3d render, photorealistic, photo",
+  style: ", anime style, cel shading, detailed face, cinematic lighting, high detail",
+};
+
+function txt2img(prompt, width, height, seed, d) {
+  return {
+    "4": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: d.ckpt } },
+    "5": { class_type: "EmptyLatentImage", inputs: { width, height, batch_size: 1 } },
+    "6": { class_type: "CLIPTextEncode", inputs: { text: prompt, clip: ["4", 1] } },
+    "7": { class_type: "CLIPTextEncode", inputs: { text: d.neg, clip: ["4", 1] } },
+    "3": { class_type: "KSampler", inputs: { seed, steps: d.steps, cfg: d.cfg, sampler_name: d.sampler, scheduler: "normal", denoise: 1, model: ["4", 0], positive: ["6", 0], negative: ["7", 0], latent_image: ["5", 0] } },
+    "8": { class_type: "VAEDecode", inputs: { samples: ["3", 0], vae: ["4", 2] } },
+    "9": { class_type: "SaveImage", inputs: { filename_prefix: "fmworld", images: ["8", 0] } },
+  };
+}
+function img2img(prompt, imgName, seed, d, denoise) {
+  return {
+    "10": { class_type: "LoadImage", inputs: { image: imgName } },
+    "4": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: d.ckpt } },
+    "8e": { class_type: "VAEEncode", inputs: { pixels: ["10", 0], vae: ["4", 2] } },
+    "6": { class_type: "CLIPTextEncode", inputs: { text: prompt, clip: ["4", 1] } },
+    "7": { class_type: "CLIPTextEncode", inputs: { text: d.neg, clip: ["4", 1] } },
+    "3": { class_type: "KSampler", inputs: { seed, steps: d.steps, cfg: d.cfg, sampler_name: d.sampler, scheduler: "normal", denoise, model: ["4", 0], positive: ["6", 0], negative: ["7", 0], latent_image: ["8e", 0] } },
+    "8": { class_type: "VAEDecode", inputs: { samples: ["3", 0], vae: ["4", 2] } },
+    "9": { class_type: "SaveImage", inputs: { filename_prefix: "fmworld", images: ["8", 0] } },
+  };
+}
+
+async function genImages(w, flags) {
+  const d = {
+    ...DEF,
+    comfy: f1(flags, "comfy") || process.env.FM_COMFY_URL || DOTENV.FM_COMFY_URL || DEF.comfy,
+    ckpt: f1(flags, "ckpt") || process.env.FM_CKPT || DOTENV.FM_CKPT || DEF.ckpt,
+  };
+  const steps = Number(f1(flags, "steps") || d.steps), cfg = Number(f1(flags, "cfg") || d.cfg);
+  const sampler = f1(flags, "sampler") || d.sampler;
+  d.steps = steps; d.cfg = cfg; d.sampler = sampler;
+  d.neg = f1(flags, "neg") || d.neg; d.style = f1(flags, "style") ?? d.style;
+  const outdir = f1(flags, "outdir") || "fm-imgs";
+  mkdirSync(outdir, { recursive: true });
+  const seedBase = Number(f1(flags, "seed") || 1000);
+  const denoise = Number(f1(flags, "denoise") || 0.55);
+  const prompts = {}; (flags.prompt || []).forEach((s) => { const [k, ...r] = s.split("="); prompts[k] = r.join("="); });
+  const refs = {}; (flags.ref || []).forEach((s) => { const [k, p] = s.split("="); refs[k] = p; });
+
+  const targets = (f1(flags, "targets") || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!targets.length) die("--targets required, e.g. thumbnail,loc:loc-hub,ent:guard");
+
+  const jobs = [];
+  targets.forEach((key, i) => {
+    // Size follows the target kind, never the prompt override: portraits for
+    // entities, landscapes for locations, square for the thumbnail.
+    let size;
+    if (key === "thumbnail") size = [1024, 1024];
+    else if (key.startsWith("ent:")) size = [832, 1216];
+    else if (key.startsWith("loc:")) size = [1216, 832];
+    else die("unknown target key: " + key);
+    let prompt = prompts[key];
+    if (!prompt) {
+      if (key === "thumbnail") prompt = (w.worldOverview.description || "").split(". ")[0] + ". world key art";
+      else prompt = (resolve(w, key).imageTags || resolve(w, key).name);
+    }
+    prompt += d.style;
+    const ref = refs[key];
+    jobs.push({ key, graph: ref ? img2img(prompt, ref, seedBase + i, d, denoise) : txt2img(prompt, size[0], size[1], seedBase + i, d), ref });
+  });
+
+  // upload refs
+  for (const j of jobs) {
+    if (!j.ref) continue;
+    const buf = readFileSync(j.ref);
+    const fd = new FormData();
+    fd.append("image", new Blob([buf]), basename(j.ref));
+    fd.append("type", "input"); fd.append("overwrite", "true");
+    const r = await fetch(d.comfy + "/upload/image", { method: "POST", body: fd });
+    if (!r.ok) die("upload failed for " + j.ref + ": " + (await r.text()));
+    const jj = await r.json();
+    j.graph["10"].inputs.image = jj.name;
+  }
+
+  const ids = {};
+  for (const j of jobs) {
+    const r = await fetch(d.comfy + "/prompt", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: j.graph, client_id: "fmworld" }) });
+    const jj = await r.json();
+    if (!r.ok || (jj.node_errors && Object.keys(jj.node_errors).length)) { console.error("queue fail", j.key, JSON.stringify(jj).slice(0, 300)); continue; }
+    ids[j.key] = jj.prompt_id;
+    console.log("queued", j.key, jj.prompt_id);
+  }
+  const deadline = Date.now() + 14 * 60 * 1000;
+  const done = {};
+  while (Object.keys(done).length < jobs.length && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 6000));
+    for (const [key, pid] of Object.entries(ids)) {
+      if (done[key]) continue;
+      const h = await (await fetch(d.comfy + "/history/" + pid)).json();
+      const e = h[pid];
+      if (!e) continue;
+      if (e.status?.status_str === "success") {
+        const img = e.outputs?.["9"]?.images?.[0];
+        if (!img) continue;
+        const vr = await fetch(`${d.comfy}/view?filename=${encodeURIComponent(img.filename)}&subfolder=${encodeURIComponent(img.subfolder || "")}&type=output`);
+        const file = join(outdir, key.replace(/:/g, "_") + ".png");
+        writeFileSync(file, Buffer.from(await vr.arrayBuffer()));
+        done[key] = file;
+        console.log("saved", key, "->", file);
+      } else if (e.status?.status_str === "error") { done[key] = null; console.error("ERROR", key); }
+    }
+  }
+  const missing = jobs.map((j) => j.key).filter((k) => !done[k]);
+  console.log(missing.length ? "incomplete: " + missing.join(",") : "all generated");
+}
+
+function embedImages(w, flags) {
+  const from = f1(flags, "from") || die("--from required");
+  const map = {}; (f1(flags, "map") || "").split(",").filter(Boolean).forEach((s) => { const [k, v] = s.split("="); map[k] = v; });
+  if (!Object.keys(map).length) die("--map required, e.g. thumbnail=thumbnail.webp,ent:guard=guard.webp");
+  const quality = f1(flags, "quality") || "80";
+  let n = 0;
+  for (const [key, file] of Object.entries(map)) {
+    let src = join(from, file);
+    if (!existsSync(src)) die("no such file: " + src);
+    let data;
+    if (src.endsWith(".png") || src.endsWith(".jpg") || src.endsWith(".jpeg")) {
+      const webp = src.replace(/\.(png|jpe?g)$/i, ".webp");
+      execFileSync("cwebp", ["-q", String(quality), "-quiet", src, "-o", webp]);
+      src = webp;
+    }
+    if (!src.endsWith(".webp")) die("embed expects .webp or convertible png/jpg: " + src);
+    const url = "data:image/webp;base64," + readFileSync(src).toString("base64");
+    if (key === "thumbnail") w.worldOverview.thumbnail = url;
+    else if (key.startsWith("loc:")) { const l = resolve(w, key); if (flags.append) (l.images ||= []).push({ data: url }); else l.images = [{ data: url }]; }
+    else if (key.startsWith("ent:")) { const e = resolve(w, key); if (flags.append) (e.images ||= []).push({ data: url }); else e.images = [{ data: url }]; }
+    else die("unknown embed key: " + key);
+    n++;
+  }
+  console.log("embedded", n, "images");
+}
+
+// ---------- main ----------
+
+const [cmd, ...rest] = process.argv.slice(2);
+const { pos, flags } = parseArgs(rest);
+const file = pos[0];
+
+const MUTATING = new Set(["patch", "add-stat", "add-group", "add-trait", "add-entry", "add-dict", "add-loc", "add-ent", "add-opening", "add-update", "embed"]);
+
+function mutate(fn) {
+  const w = loadWorld(file);
+  fn(w);
+  const { errs } = validate(w);
+  if (errs.length) { console.error("post-change validation failed:\n" + errs.join("\n")); process.exit(1); }
+  saveWorld(file, w, { backup: !flags["no-backup"] });
+  console.log("ok: " + basename(file) + " updated (backup at " + basename(file) + ".bak)");
+}
+
+switch (cmd) {
+  case "validate": {
+    const w = loadWorld(file);
+    const { errs, warns } = validate(w, { verbose: flags.verbose === true });
+    warns.forEach((x) => console.log("warn: " + x));
+    if (errs.length) { console.error("ERRORS:\n" + errs.join("\n")); process.exit(1); }
+    console.log("valid: " + file);
+    break;
+  }
+  case "summary": summary(loadWorld(file)); break;
+  case "show": {
+    if (!pos[1]) die("usage: fmworld show <file> <selector>");
+    console.log(JSON.stringify(stripMedia(resolve(loadWorld(file), pos[1])), null, 2));
+    break;
+  }
+  case "patch": {
+    if (pos.length < 3) die("usage: fmworld patch <file> <selector> <field> --search S --replace R [--dry]");
+    const [sel, field] = pos.slice(1);
+    const search = f1(flags, "search") ?? die("--search required");
+    const repl = f1(flags, "replace") ?? die("--replace required");
+    const applyPatch = (w) => {
+      const node = resolve(w, sel);
+      const cur = node[field];
+      if (typeof cur !== "string") die(`field ${field} on ${sel} is not a string`);
+      const i = cur.indexOf(search);
+      if (i === -1) die("search string not found in " + sel + "." + field);
+      if (cur.indexOf(search, i + 1) !== -1) die("search string not unique in " + sel + "." + field);
+      return { node, next: cur.slice(0, i) + repl + cur.slice(i + search.length) };
+    };
+    if (flags.dry) { console.log(JSON.stringify(applyPatch(loadWorld(file)).next)); break; }
+    mutate((w) => { const r = applyPatch(w); r.node[field] = r.next; });
+    break;
+  }
+  case "add-stat": {
+    mutate((w) => {
+      const where = f1(flags, "where") || "persona";
+      const target = where === "persona" ? personaOf(w) : w;
+      (target.stats ||= []);
+      const id = f1(flags, "id") || slug(f1(flags, "name") || die("--name required"));
+      if ((target.stats || []).some((s) => s.id === id)) die("stat id exists: " + id);
+      const st = {
+        id, name: f1(flags, "name"), type: "number",
+        description: f1(flags, "desc") || "",
+        min: Number(f1(flags, "min") ?? 0), max: Number(f1(flags, "max") ?? 100),
+        value: Number(f1(flags, "starting") ?? 0), starting: Number(f1(flags, "starting") ?? 0),
+        regen: Number(f1(flags, "regen") ?? 0), thresholdUnit: f1(flags, "unit") || "percent",
+        descriptors: (f1(flags, "descriptors") || "").split(";").filter(Boolean).map((pair, i) => {
+          const [t, ...txt] = pair.split(":");
+          return { id: id + "-d" + i, threshold: Number(t), description: txt.join(":") };
+        }),
+      };
+      if (f1(flags, "hidden")) st.hidden = true;
+      if (st.value !== st.starting) st.value = st.starting;
+      target.stats.push(st);
+    });
+    break;
+  }
+  case "add-group": {
+    mutate((w) => {
+      const p = personaOf(w);
+      (p.traitGroups ||= []);
+      const id = f1(flags, "id") || slug(f1(flags, "name") || die("--name required"));
+      p.traitGroups.push({
+        id, name: f1(flags, "name"), parentId: null, order: Number(f1(flags, "order") ?? p.traitGroups.length),
+        playerDescription: f1(flags, "desc") || "", aiDescription: f1(flags, "ai-desc") || "",
+        maxPicks: Number(f1(flags, "max-picks") ?? 1), minPicks: Number(f1(flags, "min-picks") ?? 0),
+      });
+    });
+    break;
+  }
+  case "set-group": {
+    if (!pos[1]) die("usage: fmworld set-group <file> <groupId> [--min-picks N] [--max-picks N] [--desc D] [--ai-desc D]");
+    mutate((w) => {
+      const g = resolve(w, "group:" + pos[1]);
+      if (flags["min-picks"]) g.minPicks = Number(f1(flags, "min-picks"));
+      if (flags["max-picks"]) g.maxPicks = Number(f1(flags, "max-picks"));
+      if (flags.desc) g.playerDescription = f1(flags, "desc");
+      if (flags["ai-desc"]) g.aiDescription = f1(flags, "ai-desc");
+    });
+    break;
+  }
+  case "add-trait": {
+    mutate((w) => {
+      const p = personaOf(w);
+      const gid = f1(flags, "group") || die("--group required");
+      const id = f1(flags, "id") || slug(f1(flags, "name") || die("--name required"));
+      const t = {
+        id, name: f1(flags, "name"), groupId: gid, order: Number(f1(flags, "order") ?? (p.traits || []).length),
+        playerDescription: f1(flags, "desc") || "", aiDescription: f1(flags, "ai-desc") || "", modifiers: [],
+      };
+      if (f1(flags, "default")) t.isDefault = true;
+      (f1(flags, "mods") || "").split(",").filter(Boolean).forEach((m, i) => {
+        const [statId, facet, amount] = m.split(":");
+        t.modifiers.push({ id: `${id}-${i}`, kind: "stat", statId, facet, amount: Number(amount) });
+      });
+      (p.traits ||= []).push(t);
+    });
+    break;
+  }
+  case "add-dict": {
+    mutate((w) => {
+      const id = f1(flags, "id") || slug(f1(flags, "name") || die("--name required"));
+      (w.dictionaries ||= []).push({ id, name: f1(flags, "name"), enabled: true, description: f1(flags, "desc") || "", thumbnail: null, entries: [] });
+    });
+    break;
+  }
+  case "add-entry": {
+    mutate((w) => {
+      const book = resolve(w, "dict:" + (f1(flags, "dict") || die("--dict required")));
+      (book.entries ||= []);
+      const id = f1(flags, "id") || slug(f1(flags, "name") || die("--name required"));
+      book.entries.push({
+        id, enabled: true, name: f1(flags, "name"),
+        key: (f1(flags, "keys") || "").split(",").map((s) => s.trim()).filter(Boolean),
+        value: f1(flags, "value") || die("--value required"),
+        constant: f1(flags, "constant") === true || flags.constant === true,
+        position: f1(flags, "position") || "before",
+      });
+    });
+    break;
+  }
+  case "add-loc": {
+    mutate((w) => {
+      const id = f1(flags, "id") || slug(f1(flags, "name") || die("--name required"));
+      const l = {
+        id, name: f1(flags, "name"),
+        playerDescription: f1(flags, "player-desc") || "", aiDescription: f1(flags, "ai-desc") || "", aiSummary: f1(flags, "ai-summary") || "",
+        images: [], imageTags: f1(flags, "tags") || "", ambientSound: null,
+        canvasPosition: { x: Number(f1(flags, "x") ?? 0), y: Number(f1(flags, "y") ?? 0) },
+      };
+      const parent = f1(flags, "parent");
+      if (parent) l.parentId = parent;
+      if (f1(flags, "start")) l.isStarting = true;
+      (w.locations ||= []).push(l);
+    });
+    break;
+  }
+  case "add-ent": {
+    mutate((w) => {
+      const id = f1(flags, "id") || slug(f1(flags, "name") || die("--name required"));
+      const e = {
+        id, name: f1(flags, "name"), type: f1(flags, "type") || "Person", kind: "unique",
+        playerDescription: f1(flags, "player-desc") || "", aiDescription: f1(flags, "ai-desc") || "", aiSummary: f1(flags, "ai-summary") || "",
+        imageTags: f1(flags, "tags") || "", sound: null, model: null,
+      };
+      if (f1(flags, "aliases")) e.aliases = f1(flags, "aliases").split(",").map((s) => s.trim());
+      if (f1(flags, "persona")) { e.customPersona = true; e.stats ||= []; e.traitGroups ||= []; e.traits ||= []; }
+      const at = f1(flags, "at");
+      if (at) { const loc = resolve(w, "loc:" + at); (loc.entities ||= []).push(id); }
+      (w.entities ||= []).push(e);
+    });
+    break;
+  }
+  case "add-opening": {
+    mutate((w) => {
+      const id = f1(flags, "id") || slug(f1(flags, "text") || die("--text required")).slice(0, 40);
+      (w.worldOverview.openings ||= []).push({ id, kind: f1(flags, "kind") || "narration", text: f1(flags, "text") || die("--text required") });
+      (w.worldOverview.openingWeights ||= {})[id] = Number(f1(flags, "weight") ?? 1);
+    });
+    break;
+  }
+  case "add-update": {
+    mutate((w) => {
+      const id = f1(flags, "id") || slug(f1(flags, "name") || die("--name required"));
+      (w.statUpdates ||= []).push({ id, name: f1(flags, "name"), prompt: f1(flags, "prompt") || die("--prompt required"), stats: (f1(flags, "stats") || "").split(",").map((s) => s.trim()).filter(Boolean), messageHistory: [] });
+    });
+    break;
+  }
+  case "scaffold": {
+    const out = file || die("usage: fmworld scaffold <outfile> --name NAME");
+    if (existsSync(out)) die("refusing to overwrite: " + out);
+    const name = f1(flags, "name") || die("--name required");
+    const w = {
+      id: slug(name), version: "3.3.0",
+      worldOverview: {
+        name, description: f1(flags, "desc") || "", author: f1(flags, "author") || "",
+        thumbnail: null, bgm: null, systemPrompt: "You are the narrator and game engine of this world. Narrate in second person, present tense. Keep player agency sacred.",
+        tags: [], readme: "", introReadme: "", openings: [], openingWeights: {},
+      },
+      stats: [],
+      locations: [{ id: "loc-start", name: "Starting Location", playerDescription: "", aiDescription: "", aiSummary: "", images: [], imageTags: "", ambientSound: null, canvasPosition: { x: 0, y: 0 }, isStarting: true }],
+      connections: [],
+      entities: [{ id: "pc-player", name: "Player", type: "Person", kind: "unique", customPersona: true, playerDescription: "", aiDescription: "{{char}} is the player character.", aiSummary: "The player.", imageTags: "", sound: null, model: null, stats: [], traitGroups: [], traits: [] }],
+      traits: [], traitGroups: [], statUpdates: [], dictionaries: [], placeholders: [],
+    };
+    const { errs } = validate(w);
+    if (errs.length) die("scaffold failed validation: " + errs.join("; "));
+    writeFileSync(out, JSON.stringify(w, null, 2) + "\n");
+    console.log("scaffolded " + out);
+    break;
+  }
+  case "edit": {
+    if (!pos[1]) die("usage: fmworld edit <file> <selector> [--set k=v ...] [--set-json k=json] [--unset k ...]");
+    mutate((w) => {
+      const node = resolve(w, pos[1]);
+      for (const kv of flags.set || []) {
+        const [k, ...r] = kv.split("=");
+        let val; try { val = JSON.parse(r.join("=")); } catch { val = r.join("="); }
+        node[k] = val;
+      }
+      for (const kv of flags["set-json"] || []) {
+        const [k, ...r] = kv.split("=");
+        node[k] = JSON.parse(r.join("="));
+      }
+      for (const k of flags.unset || []) delete node[k];
+    });
+    break;
+  }
+  case "rm": {
+    if (!pos[1]) die("usage: fmworld rm <file> <selector> [--cascade]");
+    const cascade = flags.cascade === true;
+    mutate((w) => {
+      const [kind, id] = pos[1].split(":");
+      if (kind === "stat") {
+        const name = allStats(w).find((s) => s.id === id)?.name;
+        const p = personaOf(w);
+        for (const arr of [w.stats, p.stats]) {
+          const i = (arr || []).findIndex((s) => s.id === id);
+          if (i >= 0) { arr.splice(i, 1); break; }
+        }
+        for (const t of p.traits || []) t.modifiers = (t.modifiers || []).filter((m) => m.statId !== id);
+        for (const su of w.statUpdates || []) if (name) su.stats = (su.stats || []).filter((n) => n !== name);
+      } else if (kind === "loc") {
+        const l = resolve(w, pos[1]);
+        if (l.isStarting) die("location is the starting point — give another location isStarting first");
+        w.locations = w.locations.filter((x) => x.id !== id);
+        w.connections = (w.connections || []).filter((c) => c.a !== id && c.b !== id);
+        for (const ch of w.locations) if (ch.parentId === id) { if (l.parentId) ch.parentId = l.parentId; else delete ch.parentId; }
+      } else if (kind === "ent") {
+        const e = resolve(w, pos[1]);
+        if (e.customPersona) die("cannot remove the customPersona entity");
+        w.entities = w.entities.filter((x) => x.id !== id);
+        for (const l of w.locations || []) if (Array.isArray(l.entities)) l.entities = l.entities.filter((x) => x !== id);
+      } else if (kind === "trait") {
+        const p = personaOf(w); p.traits = (p.traits || []).filter((t) => t.id !== id);
+      } else if (kind === "group") {
+        const p = personaOf(w);
+        const n = (p.traits || []).filter((t) => t.groupId === id).length;
+        if (n && !cascade) die(`group ${id} has ${n} traits — re-run with --cascade to remove them too`);
+        if (cascade) p.traits = (p.traits || []).filter((t) => t.groupId !== id);
+        p.traitGroups = (p.traitGroups || []).filter((g) => g.id !== id);
+      } else if (kind === "dict") {
+        w.dictionaries = (w.dictionaries || []).filter((d) => d.id !== id);
+      } else if (kind === "entry") {
+        for (const d of w.dictionaries || []) d.entries = (d.entries || []).filter((e) => e.id !== id);
+      } else if (kind === "opening") {
+        w.worldOverview.openings = (w.worldOverview.openings || []).filter((o) => o.id !== id);
+        delete (w.worldOverview.openingWeights || {})[id];
+      } else if (kind === "update") {
+        w.statUpdates = (w.statUpdates || []).filter((s) => s.id !== id);
+      } else if (kind === "placeholder") {
+        w.placeholders = (w.placeholders || []).filter((p) => p.id !== id);
+      } else if (kind === "phval") {
+        for (const p of w.placeholders || []) p.values = (p.values || []).filter((v) => v.id !== id);
+      } else if (kind === "conn") {
+        w.connections = (w.connections || []).filter((c) => c.id !== id);
+      } else die("cannot rm selector kind: " + kind);
+    });
+    break;
+  }
+  case "add-connection": {
+    mutate((w) => {
+      const a = f1(flags, "a") || die("--a required");
+      const b = f1(flags, "b") || die("--b required");
+      const id = f1(flags, "id") || `conn-${slug(a)}-${slug(b)}`;
+      (w.connections ||= []).push({
+        id, a, b,
+        aToB: { hint: f1(flags, "hint-a") || "" }, bToA: { hint: f1(flags, "hint-b") || "" },
+      });
+    });
+    break;
+  }
+  case "add-placeholder": {
+    mutate((w) => {
+      const id = f1(flags, "id") || slug(f1(flags, "name") || die("--name required"));
+      (w.placeholders ||= []).push({ id, name: f1(flags, "name"), values: [] });
+    });
+    break;
+  }
+  case "add-phvalue": {
+    mutate((w) => {
+      const ph = resolve(w, "placeholder:" + (f1(flags, "ph") || die("--ph required")));
+      (ph.values ||= []).push({ id: f1(flags, "id") || uuid(), text: f1(flags, "text") || die("--text required") });
+    });
+    break;
+  }
+  case "config": {
+    const source = (envName, flagName) =>
+      flags[flagName] ? "flag" : process.env[envName] ? "environment" : DOTENV[envName] ? ".env" : "default";
+    const rows = [
+      ["comfy", f1(flags, "comfy") || process.env.FM_COMFY_URL || DOTENV.FM_COMFY_URL || DEF.comfy, source("FM_COMFY_URL", "comfy")],
+      ["ckpt", f1(flags, "ckpt") || process.env.FM_CKPT || DOTENV.FM_CKPT || DEF.ckpt, source("FM_CKPT", "ckpt")],
+      ["steps", String(DEF.steps), "default"],
+      ["cfg", String(DEF.cfg), "default"],
+      ["sampler", DEF.sampler, "default"],
+    ];
+    for (const [k, v, s] of rows) console.log(`${k.padEnd(8)} ${v}  (${s})`);
+    console.log("dotenv   " + (DOTENV_LOADED.length ? DOTENV_LOADED.join(", ") : "none loaded"));
+    break;
+  }
+  case "place": {
+    if (pos.length < 2) die("usage: fmworld place <file> <ent:selector> --at <locId> | --remove");
+    const at = f1(flags, "at");
+    const remove = flags.remove === true;
+    if (!remove && !at) die("--at <locId> or --remove required");
+    mutate((w) => {
+      const e = resolve(w, pos[1]);
+      if (remove) {
+        for (const l of w.locations || []) l.entities = (l.entities || []).filter((x) => x !== e.id);
+        return;
+      }
+      const loc = resolve(w, "loc:" + at);
+      (loc.entities ||= []);
+      if (!loc.entities.includes(e.id)) loc.entities.push(e.id);
+    });
+    break;
+  }
+  case "pick": {
+    if (pos.length < 3) die("usage: fmworld pick <file> <selector> <index>");
+    const idx = Number(pos[2]);
+    mutate((w) => {
+      const node = resolve(w, pos[1]);
+      const imgs = node.images || [];
+      if (!Number.isInteger(idx) || idx < 0 || idx >= imgs.length) die(`index ${pos[2]} out of range (0..${imgs.length - 1})`);
+      const [sel] = imgs.splice(idx, 1);
+      node.images = [sel, ...imgs];
+    });
+    break;
+  }
+  case "lint": {
+    const w = loadWorld(file);
+    const warns = [], infos = [];
+    const p = (w.entities || []).find((e) => e.customPersona);
+    // stats
+    for (const s of allStats(w)) if (!(s.descriptors || []).length) warns.push(`stat ${s.id} has no descriptors`);
+    for (const s of allStats(w)) {
+      const th = (s.descriptors || []).map((d) => d.threshold);
+      if (!th.length) continue;
+      const top = Math.max(...th);
+      const ceiling = s.thresholdUnit === "raw" ? s.max : 100;
+      if (top < ceiling) warns.push(`stat ${s.id}: descriptor coverage gap above ${top} (top of range is ${ceiling})`);
+    }
+    // trait groups
+    for (const g of (p?.traitGroups || [])) {
+      const traits = (p.traits || []).filter((t) => t.groupId === g.id);
+      if ((g.minPicks ?? 0) >= 1 && !traits.some((t) => t.isDefault)) warns.push(`group ${g.id} requires picks but has no isDefault trait`);
+      if (g.maxPicks !== undefined && traits.filter((t) => t.isDefault).length > g.maxPicks) warns.push(`group ${g.id}: ${traits.filter((t) => t.isDefault).length} defaults over maxPicks ${g.maxPicks}`);
+    }
+    // entities: placement, aliases, summaries
+    const placedIn = (id) => (w.locations || []).filter((l) => (l.entities || []).includes(id)).map((l) => l.id);
+    for (const e of w.entities || []) {
+      if (!e.imageTags) warns.push(`entity ${e.id} has no imageTags`);
+      if (!e.customPersona && !e.aiSummary) infos.push(`entity ${e.id} has no aiSummary`);
+      if (!e.customPersona && placedIn(e.id).length === 0) warns.push(`entity ${e.id} (${e.name}) is placed in no location - it can never appear; use "fmworld place"`);
+      if (!e.customPersona && (e.aiDescription || "").length > 400 && !e.aiSummary) infos.push(`entity ${e.id} has a long aiDescription and no aiSummary`);
+    }
+    const aliasOwners = new Map();
+    for (const e of w.entities || []) {
+      const seen = new Set();
+      const al = e.aliases || [];
+      for (const a of al) {
+        if (seen.has(a)) infos.push(`alias self-duplicate on ${e.id}: "${a}"`);
+        seen.add(a);
+        if (/^(the|a|an)\s+/i.test(a)) warns.push(`alias-leading-article on ${e.id}: "${a}"`);
+        if (a.toLowerCase() === String(e.name || "").toLowerCase()) infos.push(`alias "${a}" on ${e.id} repeats the entity's own name, which already matches on its own`);
+        if (/\s/.test(a) && /[a-z]/.test(a) && a === a.toLowerCase() && !al.some((t) => t !== a && t.toLowerCase() === a.toLowerCase())) {
+          infos.push(`alias "${a}" on ${e.id} is all-lowercase with no capitalized twin - case-sensitive matching may miss it at sentence start`);
+        }
+        const owners = aliasOwners.get(a.toLowerCase()) || [];
+        owners.push(e.id);
+        aliasOwners.set(a.toLowerCase(), owners);
+      }
+    }
+    for (const [a, owners] of aliasOwners) if (owners.length > 1) warns.push(`entity-match-collision: alias "${a}" on ${owners.join(", ")}`);
+    // locations
+    for (const l of w.locations || []) {
+      if (!l.imageTags) warns.push(`location ${l.id} has no imageTags`);
+      if (!(l.entities || []).length) infos.push(`location ${l.id} (${l.name}) contains no entities`);
+      const touched = (w.connections || []).some((c) => c.a === l.id || c.b === l.id);
+      const kids = (w.locations || []).some((x) => x.parentId === l.id);
+      if (!touched && !kids && !l.isStarting) warns.push(`location ${l.id} has no connections and no children`);
+    }
+    for (const c of w.connections || []) if (!(c.aToB?.hint || c.bToA?.hint)) warns.push(`connection ${c.id} has empty hints`);
+    // statUpdates: the app resolver reads top-level stats only
+    const topNames = new Set((w.stats || []).map((s) => s.name));
+    const allNames = new Set(allStats(w).map((s) => s.name));
+    for (const su of w.statUpdates || []) {
+      if (!(su.stats || []).length) warns.push(`statUpdate ${su.id} touches no stats`);
+      for (const n of su.stats || []) {
+        if (allNames.has(n) && !topNames.has(n)) warns.push(`statUpdate ${su.id} targets persona stat "${n}" - the app's stat-update resolver reads top-level stats only; drive it from systemPrompt or promote the stat`);
+      }
+    }
+    // dictionary keyword substrings (app rule dictionary-keyword-substring)
+    const entries = (w.dictionaries || []).flatMap((d) => (d.entries || []).map((e) => ({ ...e, book: d.id })));
+    const norm = (e, k) => (e.caseSensitive ? String(k).trim() : String(k).trim().toLowerCase());
+    const pairs = [];
+    for (const a of entries) {
+      if (a.useRegex || a.matchWholeWords) continue;
+      for (const ka of a.key || []) {
+        const oa = norm(a, ka);
+        for (const b2 of entries) {
+          if (b2 === a || b2.useRegex) continue;
+          for (const kb of b2.key || []) {
+            const ob = norm(b2, kb);
+            if (ob.length > oa.length && ob.includes(oa)) pairs.push([a.id, b2.id, ka, kb]);
+          }
+        }
+      }
+    }
+    if (pairs.length) warns.push(`dictionary-keyword-substring: ${pairs.length} keyword(s) are substrings of another entry's keyword (one match activates both): ` + pairs.slice(0, 8).map(([a, b2, ka, kb]) => `${a}:${ka} ~ ${b2}:${kb}`).join(", ") + (pairs.length > 8 ? ` (+${pairs.length - 8} more)` : ""));
+    // placeholders / openings / systemPrompt
+    for (const ph of w.placeholders || []) if ((ph.values || []).length < 3) warns.push(`placeholder ${ph.id} has <3 values`);
+    const corpus = [
+      w.worldOverview.systemPrompt, w.worldOverview.readme, w.worldOverview.introReadme,
+      ...(w.worldOverview.openings || []).map((o) => o.text),
+      ...(w.locations || []).flatMap((l) => [l.playerDescription, l.aiDescription, l.aiSummary]),
+      ...(w.entities || []).flatMap((e) => [e.playerDescription, e.aiDescription, e.aiSummary]),
+      ...(w.dictionaries || []).flatMap((d) => (d.entries || []).flatMap((en) => [en.value, en.name])),
+      ...allStats(w).flatMap((s) => [s.description]),
+      ...(w.statUpdates || []).map((s) => s.prompt),
+    ].filter(Boolean).join("\n").toLowerCase();
+    for (const ph of w.placeholders || []) {
+      if (!corpus.includes(String(ph.name || "").toLowerCase()) && !corpus.includes(String(ph.id).toLowerCase())) {
+        infos.push(`placeholder ${ph.id} (${ph.name}) is defined but never used`);
+      }
+    }
+    for (const o of w.worldOverview.openings || []) if (w.worldOverview.openingWeights?.[o.id] === 0) warns.push(`opening ${o.id} has weight 0`);
+    if ((w.worldOverview.systemPrompt || "").length < 400) warns.push("systemPrompt under 400 chars");
+    const tagSeen = new Map();
+    for (const n of [...(w.locations || []), ...(w.entities || [])]) {
+      if (!n.imageTags) continue;
+      if (tagSeen.has(n.imageTags)) warns.push(`duplicate imageTags on ${n.id} and ${tagSeen.get(n.imageTags)}`);
+      else tagSeen.set(n.imageTags, n.id);
+    }
+    console.log(warns.length ? warns.map((x) => "warn: " + x).join("\n") : "lint: no warnings");
+    for (const x of infos) console.log("info: " + x);
+    if (flags.strict && (warns.length || infos.length)) process.exit(1);
+    break;
+  }
+  case "refs": {
+    if (!pos[1]) die("usage: fmworld refs <file> <selector>");
+    const w = loadWorld(file);
+    const [kind, id] = pos[1].split(":");
+    const p = (w.entities || []).find((e) => e.customPersona);
+    const out = [];
+    if (kind === "stat") {
+      const s = allStats(w).find((x) => x.id === id);
+      if (!s) die(`no stat ${id}`);
+      for (const t of p?.traits || []) for (const m of t.modifiers || []) if (m.statId === id) out.push(`trait ${t.id} modifier (${m.facet} ${m.amount})`);
+      for (const su of w.statUpdates || []) if ((su.stats || []).includes(s.name)) out.push(`statUpdate ${su.id}`);
+    } else if (kind === "loc") {
+      for (const c of w.connections || []) if (c.a === id || c.b === id) out.push(`connection ${c.id} (to ${c.a === id ? c.b : c.a})`);
+      for (const l of w.locations || []) if (l.parentId === id) out.push(`child location ${l.id}`);
+    } else if (kind === "ent") {
+      for (const l of w.locations || []) if (Array.isArray(l.entities) && l.entities.includes(id)) out.push(`location ${l.id} entity list`);
+    } else if (kind === "trait") {
+      const t = (p?.traits || []).find((x) => x.id === id);
+      if (!t) die(`no trait ${id}`);
+      out.push(`group ${t.groupId}`);
+    } else if (kind === "group") {
+      out.push(`${(p?.traits || []).filter((t) => t.groupId === id).length} traits`);
+    } else if (kind === "dict") {
+      const d = (w.dictionaries || []).find((x) => x.id === id);
+      if (!d) die(`no dictionary ${id}`);
+      out.push(`${(d.entries || []).length} entries`);
+    } else if (kind === "entry") {
+      const d = (w.dictionaries || []).find((dd) => (dd.entries || []).some((e) => e.id === id));
+      if (!d) die(`no dict entry ${id}`);
+      out.push(`book ${d.id}`);
+    } else if (kind === "opening") out.push(`weight ${w.worldOverview.openingWeights?.[id]}`);
+    else if (kind === "update") {
+      const su = (w.statUpdates || []).find((x) => x.id === id);
+      if (!su) die(`no statUpdate ${id}`);
+      out.push(`stats: ${(su.stats || []).join(", ") || "(none)"}`);
+    } else if (kind === "placeholder") {
+      const ph = (w.placeholders || []).find((x) => x.id === id);
+      if (!ph) die(`no placeholder ${id}`);
+      out.push(`${(ph.values || []).length} values`);
+    } else if (kind === "phval") {
+      const ph = (w.placeholders || []).find((x) => (x.values || []).some((v) => v.id === id));
+      if (!ph) die(`no placeholder value ${id}`);
+      out.push(`placeholder ${ph.id}`);
+    } else die(`unknown selector kind: ${kind}`);
+    console.log(out.length ? out.join("\n") : "(no inbound references)");
+    break;
+  }
+  case "diff": {
+    if (!pos[1]) die("usage: fmworld diff <fileA> <fileB>");
+    const A = loadWorld(pos[0]), B = loadWorld(pos[1]);
+    const lines = [];
+    const mediaKB = (v) => (typeof v === "string" && v.startsWith("data:") ? Math.round(v.length / 1024) + "KB" : "none");
+    const cmpFields = (a, b, label) => {
+      for (const k of new Set([...Object.keys(a || {}), ...Object.keys(b || {})])) {
+        const x = a?.[k], y = b?.[k];
+        if (JSON.stringify(x) === JSON.stringify(y)) continue;
+        const mx = typeof x === "string" && x.startsWith("data:"), my = typeof y === "string" && y.startsWith("data:");
+        lines.push(mx || my ? `${label}: ${k} media ${mediaKB(x)} -> ${mediaKB(y)}` : `${label}: ${k} changed`);
+      }
+    };
+    const persona = (w) => (w.entities || []).find((e) => e.customPersona);
+    const sections = [
+      ["stat", (w) => [...(w.stats || []), ...(persona(w)?.stats || [])]],
+      ["location", (w) => w.locations || []],
+      ["connection", (w) => w.connections || []],
+      ["entity", (w) => w.entities || []],
+      ["trait", (w) => persona(w)?.traits || []],
+      ["group", (w) => persona(w)?.traitGroups || []],
+      ["dictEntry", (w) => (w.dictionaries || []).flatMap((d) => (d.entries || []).map((e) => ({ ...e, book: d.id })))],
+      ["placeholderValue", (w) => (w.placeholders || []).flatMap((p2) => (p2.values || []).map((v) => ({ ...v, ph: p2.id })))],
+      ["opening", (w) => w.worldOverview.openings || []],
+      ["statUpdate", (w) => w.statUpdates || []],
+      ["dict", (w) => w.dictionaries || []],
+      ["placeholder", (w) => w.placeholders || []],
+    ];
+    for (const [name, get] of sections) {
+      const ma = new Map(get(A).map((x) => [x.id, x])), mb = new Map(get(B).map((x) => [x.id, x]));
+      for (const id of mb.keys()) if (!ma.has(id)) lines.push(`+ ${name} ${id}`);
+      for (const id of ma.keys()) if (!mb.has(id)) lines.push(`- ${name} ${id}`);
+      for (const [id, x] of ma) if (mb.has(id)) cmpFields(x, mb.get(id), `~ ${name} ${id}`);
+    }
+    cmpFields(A.worldOverview, B.worldOverview, "~ worldOverview");
+    console.log(lines.length ? lines.join("\n") : "no differences");
+    break;
+  }
+  case "gen": genImages(loadWorld(file), flags); break;
+  case "embed": mutate((w) => embedImages(w, flags)); break;
+  default:
+    console.log(`fmworld — Formamorph world CLI
+
+  validate <file> [--verbose]          referential + schema checks
+  summary <file>                       YAML overview of the world
+  show <file> <selector>               print one node (media stripped)
+                                          selectors: overview stat:<id> loc:<id> ent:<id>
+                                                     dict:<id> entry:<id> trait:<id>
+                                                     group:<id> opening:<id> update:<id> conn:<id>
+                                                     placeholder:<id> phval:<id>
+  patch <file> <selector> <field> --search S --replace R [--dry]
+  add-stat <file> --where world|persona --id --name [--min --max --starting
+            --desc --unit raw|percent --hidden --descriptors "T:text;T:text"]
+  add-group <file> --id --name [--desc --ai-desc --max-picks --min-picks --order]
+  set-group <file> <groupId> [--min-picks N] [--max-picks N] [--desc D] [--ai-desc D]
+  add-trait <file> --group G --id --name [--desc --ai-desc --default --order
+            --mods "statId:facet:amount,..."]
+  add-dict <file> --id --name [--desc]
+  add-entry <file> --dict D --id --name --keys k1,k2 --value V [--constant] [--position before|after]
+  add-loc <file> --id --name [--parent L] [--start] [--player-desc --ai-desc --ai-summary --tags --x --y]
+  add-ent <file> --id --name [--type Person] [--persona] [--at locId] [--player-desc --ai-desc --ai-summary --tags --aliases a,b]
+  place <file> <ent:selector> --at <locId> | --remove   (entity placement in locations)
+  add-opening <file> --id --kind narration|action --text T --weight N
+  add-update <file> --id --name --prompt P --stats a,b
+  add-connection <file> --a locId --b locId [--hint-a TEXT] [--hint-b TEXT] [--id ID]
+  add-placeholder <file> --id --name
+  add-phvalue <file> --ph PHID --text TEXT [--id ID]
+  edit <file> <selector> [--set k=v ...] [--set-json k=json] [--unset k ...]
+  rm <file> <selector> [--cascade]        (cleans references; refuses starting loc / persona)
+  pick <file> <selector> <index>          move images[index] to the head (displayed image)
+  lint <file> [--strict]                  quality warnings bench (warnings only by default)
+  refs <file> <selector>                  inbound references to a node
+  diff <fileA> <fileB>                    media-aware node-level diff
+  scaffold <outfile> --name NAME [--author A] [--desc D]
+  gen <file> --targets thumbnail,loc:<id>,ent:<id> [--comfy URL] [--ckpt NAME]
+        [--outdir DIR] [--prompt key=text] [--ref key=/path.png] [--denoise N]
+        [--seed N] [--steps N] [--cfg N] [--sampler N] [--neg TEXT] [--style TEXT]
+  embed <file> --from DIR --map "key=file.webp,..." [--quality Q] [--append]
+  config                            show resolved settings and their sources
+
+Mutating commands validate after the change and keep <file>.bak.`);
+}

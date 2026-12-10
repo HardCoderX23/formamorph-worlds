@@ -1,0 +1,158 @@
+# Formamorph World Format — v3.3.0 reference
+
+Reverse-engineered from the commercial 3.11.0 build (`app.asar`) and cross-checked
+against the bundled default worlds (veilwood, emberwatch, rampage, drone, valentines,
+slime, sugarscape) plus the community fork's `docs/WorldFormat.md`. A world is a single
+JSON object, imported from the main menu.
+
+## Top-level keys
+
+`version` · `worldOverview` · `stats` · `locations` · `connections` · `entities` ·
+`traits` · `traitGroups` · `statUpdates` · `dictionaries` · `placeholders` · (`id` optional)
+
+## worldOverview
+
+`name` · `description` · `author` · `thumbnail` (data-URL or null) · `bgm` (null) ·
+`systemPrompt` · `tags[]` · `readme` (markdown) · `introReadme` (markdown) ·
+`openings[]` · `openingWeights{openingId: number}` · (`mapBackground` optional)
+
+- `openings[]`: `{id, text, kind}` with `kind` ∈ `action` | `narration`. One is chosen
+  at game start by weight. Keep weights so the intended default has the highest.
+- `openingWeights` must cover every opening id exactly.
+
+## stats (two tiers)
+
+- **World stats** live in top-level `stats` (state of the world: exposure, progress,
+  hidden arcs).
+- **Persona stats** live on the `customPersona` entity's `stats` (the player's own
+  condition and state: stamina, resolve, exposure…).
+
+Both tiers are shown to the AI and (unless `hidden`) to the player.
+
+Stat shape:
+
+```json
+{
+  "id": "height", "name": "Height", "type": "number",
+  "description": "...", "min": 0, "max": 200,
+  "value": 178, "starting": 178, "regen": 0,
+  "thresholdUnit": "percent", "hidden": false,
+  "descriptors": [{ "id": "h-full", "threshold": 100, "description": "..." }]
+}
+```
+
+### Descriptor semantics (the trap)
+
+The runtime picks **the first descriptor in array order whose `threshold` is ≥ the
+stat's percent value**, where percent = `(value - min) / (max - min) * 100`
+(the editor labels the unit "percentOfMax"; with `min: 0` the two formulas agree).
+
+- Thresholds must be **ascending**; bands are `(prevThreshold, threshold]`.
+- `thresholdUnit` is `"raw"` | `"percent"`. With `"percent"`, thresholds are 0-100.
+  With `"raw"`, thresholds are raw stat values.
+- **Gotcha:** for a stat whose range isn't 0-100 (e.g. Height in cm, min 0 / max 200),
+  percent-of-range and percent-of-max differ unless `min: 0`. Prefer `min: 0` and
+  percent thresholds = value / max * 100.
+- Keep the top threshold at 100 (or cover the whole range) or high values get no
+  descriptor ("Unknown" in the UI).
+- `value` should equal `starting` in the file; trait modifiers shift `value` at
+  character creation.
+
+`hidden: true` hides the stat from the player's readout but the AI still sees it and
+its descriptors — use for narrator-only arcs (endgames, parallel transformations).
+
+## traits & traitGroups (character creation)
+
+Persona-level `traitGroups[]` + `traits[]` on the `customPersona` entity (the world-level
+`traits`/`traitGroups` arrays also exist but bundled worlds put player picks on the
+persona). Groups: `{id, name, parentId, order, playerDescription, aiDescription,
+maxPicks, minPicks}`. Traits: `{id, name, groupId, order, isDefault, playerDescription,
+aiDescription, modifiers[]}`.
+
+Modifiers: `{id, kind: "stat", statId, facet, amount}` with `facet` ∈
+`value` | `max` | `regen` (observed in bundled worlds; `starting`/`min` may exist but
+are unverified). `facet: "value"` shifts the live/starting value at creation — this is
+how "pick your starting height" works. A group with `minPicks: 1` should carry exactly
+one `isDefault: true` trait.
+
+## locations
+
+`{id, name, playerDescription, aiDescription, aiSummary, images[], imageTags,
+ambientSound, canvasPosition{x,y}, parentId?, isStarting?}`
+
+- `images[]` is `[{data: "data:image/webp;base64,..."}]` — multiple entries are allowed
+  (the app can cycle/randomize); one is normal.
+- `parentId` nests a location under another (map tree). Exactly one location overall
+  should have `isStarting: true`.
+- `imageTags` is the prompt source for in-app image generation — keep it current; it
+  doubles as documentation of the intended look.
+
+## connections
+
+`{id, a: locId, b: locId, aToB: {hint}, bToA: {hint}}` — travel edges with per-direction
+flavor hints. Both ids must exist.
+
+## entities
+
+`{id, name, type, kind, playerDescription, aiDescription, aiSummary, images[],
+imageTags, sound, model, aliases[], customPersona?, vrmPick?, stats?, traits?,
+traitGroups?, routines?, onMap?, knownIn?}`
+
+- `type` is a free-form label (`Person`, `Organization`, `AI`, `Creature`, …).
+- `kind` ∈ `generic` | `unique`.
+- `customPersona: true` marks the player entity (exactly one). `vrmPick:
+  {kind: "default"}` binds the bundled 3D avatar.
+- `aiDescription` may use the `{{char}}` macro (replaced by the entity's name).
+- `aliases[]` help the AI match the entity when the player refers to it obliquely.
+- `routines` exists but bundled worlds barely use it; skip unless needed.
+
+## statUpdates
+
+`{id, name, prompt, stats[name], messageHistory: []}` — rules the AI evaluates during
+play to move stats. **Note:** none of the seven bundled 3.3.0 worlds use statUpdates;
+stat discipline in practice lives in `systemPrompt`. Keep statUpdates as reinforcement
+for stronger models, but never rely on them alone. `stats` entries are stat **names**
+and must match a stat in either tier.
+
+## dictionaries (lorebooks)
+
+`{id, name, enabled, description, thumbnail, entries[]}`;
+entry: `{id, enabled, name, key[string], value, constant, position}`.
+
+- `key` is an **array** of trigger keywords (not a comma string).
+- `constant: true` entries are always injected; `false` entries inject when a keyword
+  matches — this is the reveal/lore-drip mechanic.
+- `position` ∈ `before` | `after` (prompt placement).
+- Use separate books for separate concerns (house rules / reveals / arcs / narrator
+  reference). The narrator reference book ("Equipment & Practice" pattern) carries
+  genre vocabulary and equipment detail the AI should use precisely.
+
+## placeholders
+
+`{id, name, values[{id, text}]}` — randomized setup fragments (backstory options).
+Complementary to trait groups: traits set mechanical starting position, placeholders
+flavor the details.
+
+## media
+
+Images: base64 data-URL strings (`data:image/webp;base64,...` preferred; png/jpeg also
+accepted). Audio/VRM: `MediaAsset` `{data, type}`. Keep webp + q~80 to hold file size
+(bundled worlds run 3-8 MB; a fully-imaged custom world lands ~3 MB).
+
+## Import behavior
+
+Worlds are imported from the main menu (or the in-app world editor). Older versions are
+migrated on import; unknown top-level keys are tolerated but don't rely on it. Validate
+with `fmworld validate` before importing.
+
+## systemPrompt design notes (model-agnostic)
+
+- Numbered rules, short sentences; small local models follow structure, not subtlety.
+- Gate everything mechanical concretely (caps, gates, "never move a stat without a
+  fictional cause in the same response").
+- Small stat increments (1-5/scene) unless a major scene event justifies more.
+- Fixed formats for recurring voices (e.g. `[SYSTEM: ...]` for a system voice).
+- Player agency: "never decide the player's actions; end every response at a point
+  where the player can act, refuse, negotiate, or escalate."
+- Content boundaries: read the player's creation picks and treat them as hard rules.
+- Depth: match the player's lead on tone and depth; state it once, plainly.
