@@ -349,7 +349,12 @@ test("place assigns and removes entity placement; lint mirrors app rules", () =>
   run("place", file, "ent:npc", "--at", "loc-start");
   const ent = w().entities.find((e) => e.id === "npc");
   assert.equal(ent.routines.length, 1);
-  assert.equal(ent.routines[0].schedule[0].action.place, "loc-start");
+  // canonical shape: schedule lives on the start, never on the routine
+  const start = ent.routines[0].starts[0];
+  assert.equal(start.place, "loc-start");
+  assert.equal(start.schedule[0].action.place, "loc-start");
+  assert.equal(ent.routines[0].schedule, undefined);
+  assert.equal(run("validate", file).code, 0);
   r = run("lint", file);
   assert.doesNotMatch(r.out, /placed in no location/);
   assert.doesNotMatch(r.out, /info: location loc-start/);
@@ -368,6 +373,16 @@ test("quoteColor round-trips and unknown swatches warn", () => {
   assert.match(run("lint", file).out, /quoteColor "chartreuse" is not an app swatch/);
   run("add-ent", file, "--id", "n4", "--name", "N4", "--quote-color", "teal");
   assert.doesNotMatch(run("lint", file).out, /quoteColor "teal"/);
+});
+
+test("validate rejects starts without a schedule array", () => {
+  const { file, w } = tmpWorld();
+  const d = w();
+  d.entities[0].routines = [{ id: "r1", starts: [{ id: "s1", place: "loc-start" }] }];
+  writeWorld(file, d);
+  const r = run("validate", file);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /schedule must be an array/);
 });
 
 test("migrate-placement moves locations[].entities intent into entity routines", () => {

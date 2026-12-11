@@ -42,22 +42,23 @@ function entityPresence(w, e) {
   }
   const places = new Set();
   const presence = new Set();
+  const rowPlaces = (a) => a.kind === "away" ? []
+    : a.kind === "stay" ? [a.place]
+    : a.kind === "wander" ? (a.places ?? []).map((x) => x.place)
+    : (a.stops ?? []).map((x) => x.place);
   for (const r of e.routines ?? []) {
     for (const s of r.starts ?? []) {
       for (const p of s.place === "@playerStart" ? [...locIds] : [s.place]) {
         presence.add(p);
         if (locIds.has(p)) places.add(p);
       }
-    }
-    for (const row of r.schedule ?? []) {
-      const a = row.action ?? {};
-      const ps = a.kind === "away" ? []
-        : a.kind === "stay" ? [a.place]
-        : a.kind === "wander" ? (a.places ?? []).map((x) => x.place)
-        : (a.stops ?? []).map((x) => x.place);
-      for (const p of ps) {
-        presence.add(p);
-        if (locIds.has(p)) places.add(p);
+      // the app reads the schedule from the START (starts[].schedule); tolerate a
+      // routine-level schedule for worlds written by older tooling
+      for (const row of [...(s.schedule ?? []), ...(r.schedule ?? [])]) {
+        for (const p of rowPlaces(row.action ?? {})) {
+          presence.add(p);
+          if (locIds.has(p)) places.add(p);
+        }
       }
     }
     if (e.kind === "unique") for (const t of r.traversable ?? []) if (typeof t === "string") presence.add(t);
@@ -73,12 +74,18 @@ function ensureStayRoutine(e, locId) {
   (e.routines ||= []);
   let r = e.routines.find((x) => x.id === placeRoutineId(locId));
   if (!r) {
-    r = { id: placeRoutineId(locId), place: locId, starts: [], schedule: [], traversable: [] };
+    r = { id: placeRoutineId(locId), name: "", starts: [] };
     e.routines.push(r);
   }
-  if (!(r.starts ?? []).some((s) => s.place === locId)) (r.starts ||= []).push({ id: `st-${e.id}-${locId}`, place: locId });
-  if (!(r.schedule ?? []).some((row) => row.action?.kind === "stay" && row.action.place === locId)) {
-    (r.schedule ||= []).push({ id: `row-${e.id}-${locId}`, action: { kind: "stay", place: locId } });
+  r.starts ||= [];
+  let s = r.starts.find((x) => x.place === locId);
+  if (!s) {
+    s = { id: `st-${e.id}-${locId}`, place: locId, weight: 1, schedule: [] };
+    r.starts.push(s);
+  }
+  s.schedule ||= [];
+  if (!s.schedule.some((row) => row.action?.kind === "stay" && row.action.place === locId)) {
+    s.schedule.push({ id: `row-${e.id}-${locId}`, action: { kind: "stay", place: locId } });
   }
 }
 
@@ -177,6 +184,18 @@ function validate(w, { verbose = false } = {}) {
 
   if (!w.version) warns.push("no version field (treated as legacy on import)");
   if (!w.worldOverview?.name) errs.push("worldOverview.name missing");
+
+  // routine shape: the app's bench reads starts[].schedule unguarded, so a start
+  // without a schedule array crashes the editor while opening the world
+  for (const e of w.entities || []) {
+    for (const r of e.routines || []) {
+      if (!r.id) errs.push(`entity ${e.id || "?"}: routine without id`);
+      for (const s of r.starts || []) {
+        if (!s.id) errs.push(`entity ${e.id || "?"} routine ${r.id}: start without id`);
+        if (!Array.isArray(s.schedule)) errs.push(`entity ${e.id || "?"} routine ${r.id} start ${s.id || "?"}: schedule must be an array (the app crashes the editor without it)`);
+      }
+    }
+  }
 
   const locIds = new Set((w.locations || []).map((l) => l.id));
   const entIds = new Set((w.entities || []).map((e) => e.id));

@@ -109,12 +109,16 @@ traitGroups?, routines?, locations?, onMap?, knownIn?, knownInPlaces?, quoteColo
   sky, blue, plum, magenta, pink, slate` (the 20-swatch app palette); **Auto** means
   the field is omitted and the app assigns one deterministically by entity index.
 - **Placement is entity-side, not location-side.** For `kind: unique|generic`
-  entities the app derives presence from `routines[]`: `starts[]` (`{id, place}`),
-  `schedule[]` rows whose `action.kind` is `stay` (one `place`), `wander`
-  (`places[]`), `patrol` (`stops[]`) or `away`, plus `traversable[]` (location
-  ids, unique entities only). Entities of other kinds read the entity's
-  `locations[]` array instead. `knownIn`/`knownInPlaces` only control what the AI
-  receives while the entity is not present; they never place it.
+  entities the app derives presence from `routines[]`: each routine is
+  `{id, name?, starts[]}`, each start is `{id, place, weight?, schedule[]}` and each
+  schedule row is `{id, action:{kind, place|places|stops}}` with `action.kind` one of
+  `stay`, `wander`, `patrol`, `away`. `traversable[]` (location ids, unique entities
+  only) adds pass-through presence. **The schedule lives on the start, not on the
+  routine** — the app's bench reads `starts[].schedule` unguarded, so a start missing
+  that array crashes the editor with `Cannot read properties of undefined
+  (reading 'flatMap')` while opening the world. Entities of other kinds read the
+  entity's `locations[]` array instead. `knownIn`/`knownInPlaces` only control what
+  the AI receives while the entity is not present; they never place it.
 - `locations[].entities` is **not** an app field — the app ignores it, so placement
   written there never reaches the game or the bench. `fmworld place` and
   `fmworld migrate-placement` write the fields the app actually reads.
