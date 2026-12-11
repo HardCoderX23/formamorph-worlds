@@ -364,8 +364,10 @@ test("quoteColor round-trips and unknown swatches warn", () => {
   run("add-ent", file, "--id", "n2", "--name", "N2", "--quote-color", "auto");
   assert.equal(w().entities.find((e) => e.id === "n1").quoteColor, "violet");
   assert.equal(w().entities.find((e) => e.id === "n2").quoteColor, undefined);
-  run("add-ent", file, "--id", "n3", "--name", "N3", "--quote-color", "teal");
-  assert.match(run("lint", file).out, /quoteColor "teal" is not an app swatch/);
+  run("add-ent", file, "--id", "n3", "--name", "N3", "--quote-color", "chartreuse");
+  assert.match(run("lint", file).out, /quoteColor "chartreuse" is not an app swatch/);
+  run("add-ent", file, "--id", "n4", "--name", "N4", "--quote-color", "teal");
+  assert.doesNotMatch(run("lint", file).out, /quoteColor "teal"/);
 });
 
 test("migrate-placement moves locations[].entities intent into entity routines", () => {

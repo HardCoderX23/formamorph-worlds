@@ -105,7 +105,8 @@ traitGroups?, routines?, locations?, onMap?, knownIn?, knownInPlaces?, quoteColo
 - `aiDescription` may use the `{{char}}` macro (replaced by the entity's name).
 - `aliases[]` help the AI match the entity when the player refers to it obliquely.
 - `quoteColor` colors this entity's quotes in the narration. Values: `amber, green,
-  violet, rose, ocean, gold, lime, indigo, red, coral, brown, olive`; **Auto** means
+  violet, rose, ocean, gold, lime, indigo, red, coral, brown, olive, emerald, teal,
+  sky, blue, plum, magenta, pink, slate` (the 20-swatch app palette); **Auto** means
   the field is omitted and the app assigns one deterministically by entity index.
 - **Placement is entity-side, not location-side.** For `kind: unique|generic`
   entities the app derives presence from `routines[]`: `starts[]` (`{id, place}`),

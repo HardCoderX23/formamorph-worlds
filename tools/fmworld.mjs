@@ -67,7 +67,8 @@ function entityPresence(w, e) {
 }
 const placeRoutineId = (locId) => `rt-place-${locId}`;
 // App swatch palette for entity.quoteColor (editor dropdown; "Auto" = field omitted).
-const QUOTE_COLORS = ["amber", "green", "violet", "rose", "ocean", "gold", "lime", "indigo", "red", "coral", "brown", "olive"];
+// Source: eBt in app.asar 3.11.0 (20 swatches); re-derive if the app is upgraded.
+const QUOTE_COLORS = ["amber", "green", "violet", "rose", "ocean", "gold", "lime", "indigo", "red", "coral", "brown", "olive", "emerald", "teal", "sky", "blue", "plum", "magenta", "pink", "slate"];
 function ensureStayRoutine(e, locId) {
   (e.routines ||= []);
   let r = e.routines.find((x) => x.id === placeRoutineId(locId));
