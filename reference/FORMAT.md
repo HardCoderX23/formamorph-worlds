@@ -206,6 +206,37 @@ entry: `{id, enabled, name, key[string], value, constant, position}`.
   reference). The narrator reference book ("Equipment & Practice" pattern) carries
   genre vocabulary and equipment detail the AI should use precisely.
 
+## Dictionary files (standalone reusable lorebooks)
+
+A **dictionary file** is a reusable, world-independent book in the app's importable
+form (`formamorphKind: "dictionary"`). The app imports it from the dictionary/library
+UI; `fmworld dict-import-world` converts a world's embedded `dictionaries[]` into it.
+
+```json
+{
+  "formamorphKind": "dictionary",
+  "format": 1,
+  "name": "Book Name",
+  "author": "...", "description": "...", "tags": ["..."],
+  "entries": [
+    { "id": "e1", "name": "Alpha", "key": ["alpha", "alphabet"],
+      "value": "...", "position": "after" }
+  ]
+}
+```
+
+- Entry core: `id`, `name`, `key[]`, `value`, `position` (`before`|`after`).
+- Optional app-compat fields carried through: `constant`, `secondaryKeys[]`,
+  `useRegex`, `caseSensitive`, `matchWholeWords`, `enabled`, and the NovelAI-lorebook
+  compat fields `priority`, `scanDepth`, `extensions` (the app defaults these when
+  absent — you may omit them).
+- `fmworld` contract applies: `dict-add`/`dict-edit`/`dict-rm`/`dict-import-world`
+  re-validate after the change and keep a rolling `<file>.bak`; `dict-validate` is the
+  handoff gate; `dict-lint` mirrors the world dictionary rules (keyword-substring
+  pairs, inert entries, invalid regexes, duplicate keywords across entries).
+- Keep dictionary files in a PRIVATE repo (they carry world-specific content); the
+  tooling is content-free and public.
+
 ## placeholders
 
 `{id, name, values[{id, text}]}` — randomized setup fragments (backstory options).

@@ -70,11 +70,15 @@ fmworld validate myworld.json --verbose
 | Delete | `rm <sel> [--cascade]` with reference cleanup |
 | Placement | `place <sel> --at <locId> \| --remove` (stay-routines, the field the app reads), `migrate-placement` (move legacy `locations[].entities` intent into routines) |
 | Images | `gen` (ComfyUI), `embed` (compress + data-URLs), `pick` (reorder displayed image) |
+| Dictionary files | `dict-new`, `dict-validate`, `dict-lint`, `dict-add`, `dict-edit`, `dict-rm`, `dict-import-world` (standalone reusable lorebooks; same mutate→re-validate→`.bak` contract) |
 
 Selectors address every node type: `overview stat: loc: ent: dict: entry: trait: group:
 opening: update: conn: placeholder: phval:` plus the remaining schema collections
 (`statgrp: entgrp: phgrp: script: tool: item: itemgrp: slot: body: placement:
 currency: effect: effectgrp: option:`).
+
+Standalone **dictionary files** (`formamorphKind: "dictionary"`) are reusable
+world-independent lorebooks; see `reference/FORMAT.md` → “Dictionary files”.
 
 Full usage: `fmworld --help`, `SKILL.md` (agent workflow), `reference/FORMAT.md` (schema).
 
