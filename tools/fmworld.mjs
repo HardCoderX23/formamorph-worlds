@@ -1192,13 +1192,38 @@ switch (cmd) {
       if (bad.length) warns.push(`weather: unknown kind(s) ${[...new Set(bad)].join(", ")} (allowed: ${WEATHER_KINDS.join(", ")})`);
     }
     // placeholder chips in prose must reference existing placeholders (app rule chip-unknown-placeholder);
-    // placeholders may be world-level, entity-owned, or dictionary-owned
-    const phIds = new Set([
-      ...(w.placeholders || []).map((ph) => ph.id),
-      ...(w.entities || []).flatMap((e) => (e.placeholders || []).map((ph) => ph.id)),
-      ...(w.dictionaries || []).flatMap((d) => (d.placeholders || []).map((ph) => ph.id)),
-      ...(w.items || []).flatMap((it) => (it.placeholders || []).map((ph) => ph.id)),
-    ]);
+    // placeholders may be world-level, entity-owned, dictionary- or item-owned
+    const allPh = [
+      ...(w.placeholders || []),
+      ...(w.entities || []).flatMap((e) => e.placeholders || []),
+      ...(w.dictionaries || []).flatMap((d) => d.placeholders || []),
+      ...(w.items || []).flatMap((it) => it.placeholders || []),
+    ];
+    const phIds = new Set(allPh.map((ph) => ph.id));
+    // F13: options[].onPins/offPins are pin sources. Validate them AND count
+    // them as pins, so option-gated placeholders are not false-reported unused.
+    // The app resolves a pin as `(valueId ? values.find(id).text : undefined) ??
+    // pin.value` - the referenced valueId's text WINS, the inline value is only
+    // a dead fallback - so an inline value that disagrees with the referenced
+    // value is the F1 pin-inversion class (e.g. a "Disable X" gate whose onPins
+    // valueId points at the ENABLED variant): checking the box injects the
+    // valueId text, not the inline one.
+    const optPinIds = new Set();
+    for (const o of w.options || []) {
+      for (const [state, pins] of [["onPins", o.onPins], ["offPins", o.offPins]]) {
+        for (const pin of pins || []) {
+          optPinIds.add(pin.placeholderId);
+          const ph = allPh.find((p) => p.id === pin.placeholderId);
+          if (!ph) { warns.push(`option ${o.id} ${state}: placeholderId ${pin.placeholderId} does not exist (dangling pin)`); continue; }
+          if (pin.valueId === undefined || pin.valueId === null) continue;
+          const val = (ph.values || []).find((v) => v.id === pin.valueId);
+          if (!val) { warns.push(`option ${o.id} ${state}: valueId ${pin.valueId} not found in placeholder ${ph.id} (dangling pin)`); continue; }
+          if (typeof pin.value === "string" && pin.value !== val.text) {
+            warns.push(`option-pin-inversion: option ${o.id} ${state} -> ${ph.id}/${pin.valueId}: the app resolves the valueId's text (the inline value is only a dead fallback), but this pin's inline value disagrees with the referenced value - the option injects the valueId text, not the inline value. For a "Disable X" gate the valueId must point at the DISABLED variant.`);
+          }
+        }
+      }
+    }
     const chipTexts = [
       w.worldOverview.systemPrompt, w.worldOverview.description, w.worldOverview.readme, w.worldOverview.introReadme,
       ...(w.worldOverview.openings || []).map((o) => o.text),
@@ -1218,7 +1243,7 @@ switch (cmd) {
     for (const ph of w.placeholders || []) {
       const pinned = [...(w.traits || []), ...(w.entities || []).flatMap((e) => e.traits || [])]
         .some((t) => (t.placeholderPins || []).some((pin) => pin.placeholderId === ph.id));
-      if (!chipHits.has(ph.id) && !pinned) {
+      if (!chipHits.has(ph.id) && !pinned && !optPinIds.has(ph.id)) {
         infos.push(`placeholder ${ph.id} (${ph.name}) is defined but never used (no {{ph:...}} chip references it and nothing pins it)`);
       }
     }

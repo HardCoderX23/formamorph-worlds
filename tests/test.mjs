@@ -674,3 +674,71 @@ test("dict-import-world pulls a world's dictionaries into the dict file", () => 
   assert.match(r2.out, /0 duplicate|1 duplicate/);
   assert.equal(d().entries.length, 1);
 });
+
+// ---------- F13: option pins as pin sources + inversion detection ----------
+
+function ph3(id, name, texts) {
+  return { id, name, values: texts.map((t, i) => ({ id: "v" + i, text: t })) };
+}
+
+test("lint counts options.onPins/offPins as pin sources (F13 false-unused fix)", () => {
+  const { file, w } = tmpWorld();
+  const d = w();
+  d.placeholders = [
+    ph3("ph-on", "On Pinned", ["a", "b", "c"]),
+    ph3("ph-off", "Off Pinned", ["a", "b", "c"]),
+    ph3("ph-unused", "Unused", ["a", "b", "c"]),
+  ];
+  d.options = [
+    { id: "opt1", name: "Opt One", type: "boolean", default: false,
+      onPins: [{ placeholderId: "ph-on", valueId: "v0", value: "a" }] },
+    { id: "opt2", name: "Opt Two", type: "boolean", default: true,
+      offPins: [{ placeholderId: "ph-off", valueId: "v0", value: "a" }] },
+  ];
+  writeWorld(file, d);
+  const out = run("lint", file).out;
+  assert.doesNotMatch(out, /ph-on .*never used/);
+  assert.doesNotMatch(out, /ph-off .*never used/);
+  assert.match(out, /ph-unused .*never used/);
+});
+
+test("lint flags dangling option pins (placeholderId / valueId)", () => {
+  const { file, w } = tmpWorld();
+  const d = w();
+  d.placeholders = [ph3("ph1", "P1", ["x", "y", "z"])];
+  d.options = [
+    { id: "opt1", name: "O1", type: "boolean", default: false,
+      onPins: [
+        { placeholderId: "ph-nope", valueId: "v0", value: "x" },
+        { placeholderId: "ph1", valueId: "v-nope", value: "x" },
+      ] },
+  ];
+  writeWorld(file, d);
+  const out = run("lint", file).out;
+  assert.match(out, /option opt1 onPins: placeholderId ph-nope does not exist/);
+  assert.match(out, /option opt1 onPins: valueId v-nope not found in placeholder ph1/);
+});
+
+test("lint flags the F1 pin-inversion class and clears the fixed shape", () => {
+  const { file, w } = tmpWorld();
+  const d = w();
+  d.placeholders = [{ id: "ph-el", name: "EL", values: [
+    { id: "v-en", text: "Content ENABLED: may appear" },
+    { id: "v-dis", text: "Content DISABLED: never introduce" },
+    { id: "v-x", text: "unused third" },
+  ] }];
+  // F1 bug shape: a "Disable X" option whose onPins valueId points at the ENABLED
+  // value while the inline value claims DISABLED. The app resolves valueId (wins),
+  // so checking the box injects ENABLED - the inline DISABLED text is dead.
+  d.options = [{ id: "opt-el", name: "Disable X Content", type: "boolean", default: false,
+    onPins: [{ placeholderId: "ph-el", valueId: "v-en", value: "Content DISABLED: never introduce" }] }];
+  writeWorld(file, d);
+  const out = run("lint", file).out;
+  assert.match(out, /option-pin-inversion/);
+  assert.match(out, /opt-el/);
+  // fixed shape: valueId points at the DISABLED value and the inline matches -> clean
+  const d2 = w();
+  d2.options[0].onPins = [{ placeholderId: "ph-el", valueId: "v-dis", value: "Content DISABLED: never introduce" }];
+  writeWorld(file, d2);
+  assert.doesNotMatch(run("lint", file).out, /option-pin-inversion/);
+});

@@ -246,6 +246,27 @@ allowed), `ownerId` (an owning entity — placeholders may also live directly on
 entities or dictionaries as `placeholders[]`). Value text may itself contain chips;
 `fmworld lint` scans those for unknown placeholder references too.
 
+## options (world toggles & element gates)
+
+`{id, name, type, default, shownToPlayer, midGame, playerDescription, onPins[], offPins[]}`
+— player-facing boolean toggles. `onPins` inject placeholder text while the option is
+ON; `offPins` while it is OFF. Each pin is
+`{placeholderId, valueId, value}`.
+
+**Resolution (decoded from the app's pin resolver):** the referenced `valueId`'s text
+**WINS**; the inline `value` is only a fallback used when `valueId` is absent or
+dangling. Consequences:
+
+- A `valueId` must point at the variant whose text you actually want injected. For a
+  "Disable X" gate, `onPins.valueId` must reference the **DISABLED** placeholder
+  value; pointing it at an ENABLED variant makes the checkbox *enable* the content
+  (the F1 pin-inversion class).
+- An inline `value` that disagrees with the referenced value's text is dead code and
+  misleading. `fmworld lint` flags both dangling option pins and this mismatch as
+  `option-pin-inversion` (a warning; fails `lint --strict`).
+- `options[].onPins`/`offPins` count as **pin sources**: a placeholder pinned only by
+  an option is not reported "never used".
+
 ## media
 
 Images: base64 data-URL strings (`data:image/webp;base64,...` preferred; png/jpeg also
