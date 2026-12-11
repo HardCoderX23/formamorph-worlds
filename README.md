@@ -71,6 +71,7 @@ fmworld validate myworld.json --verbose
 | Placement | `place <sel> --at <locId> \| --remove` (stay-routines, the field the app reads), `migrate-placement` (move legacy `locations[].entities` intent into routines) |
 | Images | `gen` (ComfyUI), `embed` (compress + data-URLs), `pick` (reorder displayed image) |
 | Dictionary files | `dict-new`, `dict-validate`, `dict-lint`, `dict-add`, `dict-edit`, `dict-rm`, `dict-import-world` (standalone reusable lorebooks; same mutate→re-validate→`.bak` contract) |
+| World sources | `split`, `compile`, `migrate`, `sources-status` (author as many YAML files, compile to one world JSON; byte-identical round-trip, fail-closed, media by path — see `reference/SOURCE-FORMAT.md`) |
 
 Selectors address every node type: `overview stat: loc: ent: dict: entry: trait: group:
 opening: update: conn: placeholder: phval:` plus the remaining schema collections

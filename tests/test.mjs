@@ -3,10 +3,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import YAML from "yaml";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI = join(HERE, "..", "tools", "fmworld.mjs");
@@ -741,4 +744,109 @@ test("lint flags the F1 pin-inversion class and clears the fixed shape", () => {
   d2.options[0].onPins = [{ placeholderId: "ph-el", valueId: "v-dis", value: "Content DISABLED: never introduce" }];
   writeWorld(file, d2);
   assert.doesNotMatch(run("lint", file).out, /option-pin-inversion/);
+});
+
+// ---------- world sources: split / compile / migrate / sources-status ----------
+
+function worldWithMedia() {
+  // scaffold + embed real webp media (thumbnail, entity, location) so the
+  // round-trip exercises image extraction + re-inlining
+  const { dir, file, w } = tmpWorld();
+  run("embed", file, "--from", FIXTURES, "--map", "thumbnail=tiny.webp,ent:pc-player=tiny.webp");
+  run("add-loc", file, "--id", "loc-garden", "--name", "Garden");
+  run("embed", file, "--from", FIXTURES, "--map", "loc:loc-garden=tiny.webp");
+  return { dir, file, w: () => JSON.parse(readFileSync(file, "utf8")) };
+}
+
+test("split -> compile round-trips a media-bearing world byte-identically", () => {
+  const { dir, file } = worldWithMedia();
+  const original = readFileSync(file, "utf8");
+  const srcdir = join(dir, "src");
+  let r = run("split", file, srcdir);
+  assert.equal(r.code, 0, r.err);
+  // sources must NOT carry base64 (the whole point)
+  const tree = readdirSync(srcdir, { recursive: true }).map((f) => join(srcdir, f));
+  const yamlFiles = tree.filter((f) => f.endsWith(".yaml"));
+  for (const f of yamlFiles) {
+    assert.doesNotMatch(readFileSync(f, "utf8"), /data:image/, `${f} should reference images by path, not inline base64`);
+  }
+  // extracted image files exist
+  assert.ok(tree.some((f) => f.endsWith(".webp")), "split should extract image files");
+  const out = join(dir, "compiled.json");
+  r = run("compile", out, srcdir);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(readFileSync(out, "utf8"), original, "recompiled world must be byte-identical");
+});
+
+test("compile is fail-closed: a dangling reference in sources blocks the write", async () => {
+  const { dir, file } = worldWithMedia();
+  const srcdir = join(dir, "src");
+  run("split", file, srcdir);
+  // corrupt: point a connection at a location that does not exist
+  const conn = join(srcdir, "system", "connections.yaml");
+  const conns = YAML.parse(readFileSync(conn, "utf8")) || [];
+  conns.push({ id: "c-bad", a: "loc-start", b: "loc-does-not-exist" });
+  writeFileSync(conn, YAML.stringify(conns, { lineWidth: 0 }));
+  const out = join(dir, "compiled.json");
+  const before = existsSync(out) ? readFileSync(out, "utf8") : null;
+  const r = run("compile", out, srcdir);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /failed validation|NOT written/);
+  assert.equal(existsSync(out) ? readFileSync(out, "utf8") : null, before, "invalid compile must not write the output");
+});
+
+test("migrate verifies round-trip and leaves the world untouched", () => {
+  const { dir, file } = worldWithMedia();
+  const original = readFileSync(file, "utf8");
+  const srcdir = join(dir, "src");
+  const r = run("migrate", file, srcdir);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /byte-identical/);
+  assert.equal(readFileSync(file, "utf8"), original, "migrate must not alter the world json");
+  assert.ok(existsSync(join(srcdir, "world.yaml")), "migrate should produce the source tree");
+});
+
+test("sources-status: up to date, then recompile-needed, then drift", async () => {
+  const { dir, file } = worldWithMedia();
+  const srcdir = join(dir, "src");
+  run("split", file, srcdir);
+  const out = join(dir, "compiled.json");
+  run("compile", out, srcdir);
+  // up to date
+  let r = run("sources-status", out, srcdir);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /up to date/);
+  // edit a source -> recompile needed
+  sleep(20);
+  const locFile = join(srcdir, "locations", "loc-garden.yaml");
+  const node = YAML.parse(readFileSync(locFile, "utf8"));
+  node.name = "Garden Renamed";
+  writeFileSync(locFile, YAML.stringify(node, { lineWidth: 0 }));
+  sleep(20);
+  r = run("sources-status", out, srcdir);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /recompile needed/);
+  // restore source, recompile, then hand-edit the JSON -> drift
+  run("compile", out, srcdir);
+  sleep(20);
+  const w = JSON.parse(readFileSync(out, "utf8"));
+  w.worldOverview.name = "Hand Edited";
+  writeFileSync(out, JSON.stringify(w, null, 2) + "\n");
+  sleep(20);
+  r = run("sources-status", out, srcdir);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /drift/);
+});
+
+test("split is idempotent", () => {
+  const { dir, file } = worldWithMedia();
+  const srcdir = join(dir, "src");
+  run("split", file, srcdir);
+  const snap = () => readdirSync(srcdir, { recursive: true }).sort().map((f) => {
+    const p = join(srcdir, f);
+    return statSync(p).isDirectory() ? f + "/" : f + ":" + readFileSync(p, "utf8").length;
+  }).join("\n");
+  const a = snap();
+  run("split", file, srcdir);
+  assert.equal(snap(), a, "re-running split should produce an identical tree");
 });

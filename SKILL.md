@@ -133,6 +133,22 @@ By default it replaces a node's `images` array; `--append` pushes onto it instea
 use append for staged variants and keep alternates in an on-disk gallery + manifest.
 Review generated portraits before embedding; keep alternates on disk.
 
+### World sources (author as many files, compile to one)
+
+For worlds edited across many sessions, author content as small diffable YAML
+source files and compile them into the world JSON. `split`/`compile` round-trip
+**byte-identically** (key order + exact media bytes), `compile` is fail-closed on
+validation, and images are referenced by path (base64 stays out of the sources).
+
+```
+fmworld split <file> <srcdir>            # bootstrap sources from an existing world
+fmworld compile <file> <srcdir>          # sources -> world json (validated, .bak)
+fmworld sources-status <file> <srcdir>   # drift check before committing
+```
+
+Keep the source tree in a PRIVATE repo (it carries world content); the compiled
+JSON is the artifact that ships. Full format: `reference/SOURCE-FORMAT.md`.
+
 ### Hand-off
 
 After the last change: `fmworld validate <file> --verbose`, then tell the user the

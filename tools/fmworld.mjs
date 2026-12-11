@@ -4,10 +4,11 @@
 // referential integrity after the change and keeps a rolling <file>.bak.
 // See ../reference/FORMAT.md for the schema and ../SKILL.md for usage.
 
-import { readFileSync, writeFileSync, existsSync, copyFileSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, copyFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import YAML from "yaml";
 
 // ---------- helpers ----------
 
@@ -667,7 +668,7 @@ const [cmd, ...rest] = process.argv.slice(2);
 const { pos, flags } = parseArgs(rest);
 const file = pos[0];
 
-const MUTATING = new Set(["patch", "add-stat", "add-group", "add-trait", "add-entry", "add-dict", "add-loc", "add-ent", "add-opening", "add-update", "embed"]);
+const MUTATING = new Set(["patch", "add-stat", "add-group", "add-trait", "add-entry", "add-dict", "add-loc", "add-ent", "add-opening", "add-update", "embed", "compile", "migrate"]);
 
 function mutate(fn) {
   const w = loadWorld(file);
@@ -686,6 +687,144 @@ function mutateDict(fn) {
   if (errs.length) { console.error("post-change validation failed:\n" + errs.join("\n")); process.exit(1); }
   saveDict(file, d, { backup: !flags["no-backup"] });
   console.log("ok: " + basename(file) + " updated (backup at " + basename(file) + ".bak)");
+}
+
+// ---------- world sources (split / compile) ----------
+// Owner ruling 2026-12-11 (world-source-compile-tooling, D1-D6 all A): world
+// content is authored as small YAML source files under sources/<world>/src/ and
+// compiled into the single world JSON the app imports. Round-trip gate:
+// split -> compile reproduces the input world BYTE-IDENTICALLY. Media is
+// reference-by-path in the sources (base64 stays OUT of diffable files) and
+// inlined at compile via the embed flow. Key order is preserved everywhere
+// (manifest order = top-level order; per-folder index.yaml = array order) so the
+// recompiled JSON matches byte-for-byte. See reference/SOURCE-FORMAT.md.
+
+const YAML_OPTS = { lineWidth: 0 }; // no folding: block scalars must stay byte-exact
+// collections authored as one YAML file each under system/
+const SYSTEM_SINGLE = ["stats", "statGroups", "statUpdates", "options", "connections",
+  "traits", "traitGroups", "entityGroups", "placeholders", "placeholderGroups"];
+// collections authored as one file per node under <coll>/ + an index.yaml order
+const FOLDER_COLLECTIONS = ["locations", "entities", "dictionaries"];
+
+const yamlDump = (o) => YAML.stringify(o, YAML_OPTS);
+const yamlRead = (p) => YAML.parse(readFileSync(p, "utf8"));
+const isImageRef = (s) => typeof s === "string" && /\.(webp|png|jpe?g)$/i.test(s);
+const isDataImage = (s) => typeof s === "string" && s.startsWith("data:image/");
+
+// inline an image file to a data URL (embed flow: webp direct, png/jpg via cwebp)
+function inlineImageFile(abs) {
+  let src = abs;
+  if (/\.(png|jpe?g)$/i.test(src)) {
+    const webp = src.replace(/\.(png|jpe?g)$/i, ".webp");
+    execFileSync("cwebp", ["-q", "80", "-quiet", src, "-o", webp]);
+    src = webp;
+  }
+  if (!/\.webp$/i.test(src)) die("source image must be .webp or convertible png/jpg: " + src);
+  return "data:image/webp;base64," + readFileSync(src).toString("base64");
+}
+
+// extract a data URL to an image file under <srcdir>/images; return the src-root-relative path
+function extractImageDataUrl(dataUrl, srcdir, name) {
+  const m = /^data:image\/(webp|png|jpeg);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+  if (!m) die(`image "${name}" is not a data:image URL`);
+  const ext = m[1] === "jpeg" ? "jpg" : m[1];
+  const rel = `images/${name}.${ext}`;
+  mkdirSync(join(srcdir, "images"), { recursive: true });
+  writeFileSync(join(srcdir, rel), Buffer.from(m[2], "base64"));
+  return rel;
+}
+
+// resolve a source image entry (path string | {src,...} | {data}) to the compiled form
+function inlineImageRef(img, srcdir) {
+  if (typeof img === "string") return { data: inlineImageFile(join(srcdir, img)) };
+  if (img && typeof img === "object" && typeof img.src === "string") {
+    const { src, ...rest } = img;
+    return { ...rest, data: inlineImageFile(join(srcdir, src)) };
+  }
+  return img;
+}
+
+function splitWorld(w, srcdir) {
+  mkdirSync(srcdir, { recursive: true });
+  mkdirSync(join(srcdir, "system"), { recursive: true });
+  // 1. manifest: top-level key order preserved; values = scalar or source ref
+  const manifest = {};
+  for (const key of Object.keys(w)) {
+    if (key === "worldOverview") manifest[key] = "system/overview.yaml";
+    else if (FOLDER_COLLECTIONS.includes(key)) manifest[key] = key;
+    else if (SYSTEM_SINGLE.includes(key)) manifest[key] = `system/${key}.yaml`;
+    else manifest[key] = w[key]; // scalars: id, version, formamorphKind, format, appVersion, ...
+  }
+  writeFileSync(join(srcdir, "world.yaml"), yamlDump(manifest));
+  // 2. system single-file collections
+  for (const key of SYSTEM_SINGLE) {
+    if (w[key] !== undefined) writeFileSync(join(srcdir, "system", key + ".yaml"), yamlDump(w[key]));
+  }
+  // 3. worldOverview: prose stays as YAML block scalars; thumbnail -> image ref
+  if (w.worldOverview && typeof w.worldOverview === "object") {
+    const ov = structuredClone(w.worldOverview);
+    if (isDataImage(ov.thumbnail)) ov.thumbnail = extractImageDataUrl(ov.thumbnail, srcdir, "thumbnail");
+    writeFileSync(join(srcdir, "system/overview.yaml"), yamlDump(ov));
+  }
+  // 4. folder collections: per-node files + index.yaml preserving array order
+  for (const coll of FOLDER_COLLECTIONS) {
+    const arr = w[coll];
+    if (!Array.isArray(arr)) continue;
+    mkdirSync(join(srcdir, coll), { recursive: true });
+    writeFileSync(join(srcdir, coll, "index.yaml"), yamlDump(arr.map((n) => n.id)));
+    arr.forEach((node, i) => {
+      const nc = structuredClone(node);
+      if (Array.isArray(nc.images)) {
+        nc.images = nc.images.map((img, j) =>
+          img && typeof img === "object" && isDataImage(img.data)
+            ? extractImageDataUrl(img.data, srcdir, `${node.id}-${j}`)
+            : img);
+      }
+      writeFileSync(join(srcdir, coll, `${node.id}.yaml`), yamlDump(nc));
+    });
+  }
+}
+
+function compileWorld(srcdir) {
+  const manifestPath = join(srcdir, "world.yaml");
+  if (!existsSync(manifestPath)) die(`no world.yaml under ${srcdir} (run split first?)`);
+  const manifest = yamlRead(manifestPath);
+  if (!manifest || typeof manifest !== "object") die("world.yaml must be a mapping");
+  const world = {};
+  for (const [key, ref] of Object.entries(manifest)) { // order preserved
+    if (typeof ref !== "string") { world[key] = ref; continue; } // scalar
+    const abs = join(srcdir, ref);
+    if (ref.endsWith(".yaml") && existsSync(abs) && statSync(abs).isFile()) {
+      const node = yamlRead(abs);
+      if (key === "worldOverview" && node && typeof node === "object" && isImageRef(node.thumbnail)) {
+        node.thumbnail = inlineImageFile(join(srcdir, node.thumbnail));
+      }
+      world[key] = node;
+    } else if (existsSync(abs) && statSync(abs).isDirectory()) {
+      const ids = yamlRead(join(abs, "index.yaml")) || [];
+      world[key] = ids.map((id) => {
+        const node = yamlRead(join(abs, `${id}.yaml`));
+        if (node && Array.isArray(node.images)) node.images = node.images.map((img) => inlineImageRef(img, srcdir));
+        return node;
+      });
+    } else {
+      world[key] = ref; // scalar string
+    }
+  }
+  return world;
+}
+
+function serializeWorld(w) { return JSON.stringify(w, null, 2) + "\n"; }
+
+// newest mtime under a directory (recursive)
+function newestMtime(dir) {
+  let max = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, entry.name);
+    if (entry.isDirectory()) max = Math.max(max, newestMtime(p));
+    else max = Math.max(max, statSync(p).mtimeMs);
+  }
+  return max;
 }
 
 switch (cmd) {
@@ -1464,6 +1603,63 @@ switch (cmd) {
     });
     break;
   }
+
+  // ---- world sources (split / compile / migrate / sources-status) ----
+  case "split": {
+    if (!pos[1]) die("usage: fmworld split <world.json> <srcdir>");
+    const w = loadWorld(file);
+    splitWorld(w, pos[1]);
+    const nFiles = readdirSync(pos[1], { recursive: true }).filter((f) => !statSync(join(pos[1], f)).isDirectory()).length;
+    console.log(`ok: split ${basename(file)} into ${pos[1]} (${nFiles} source files)`);
+    break;
+  }
+  case "compile": {
+    if (!pos[1]) die("usage: fmworld compile <world.json> <srcdir>");
+    const world = compileWorld(pos[1]);
+    const { errs } = validate(world);
+    if (errs.length) {
+      console.error("compiled world failed validation - NOT written:\n" + errs.join("\n"));
+      process.exit(1);
+    }
+    saveWorld(file, world, { backup: !flags["no-backup"] });
+    console.log(`ok: compiled ${pos[1]} -> ${basename(file)} (validated, backup at ${basename(file)}.bak)`);
+    break;
+  }
+  case "migrate": {
+    if (!pos[1]) die("usage: fmworld migrate <world.json> <srcdir>");
+    const orig = readFileSync(file, "utf8");
+    splitWorld(JSON.parse(orig), pos[1]);
+    const rebuilt = compileWorld(pos[1]);
+    const reser = serializeWorld(rebuilt);
+    if (reser !== orig) {
+      console.error("ROUND-TRIP FAILED: recompilation is not byte-identical to the original - sources NOT trusted.\n" +
+        "Inspect the diff; do not commit until split/compile reproduce the input exactly.");
+      process.exit(1);
+    }
+    const { errs } = validate(rebuilt);
+    if (errs.length) { console.error("rebuilt world failed validation:\n" + errs.join("\n")); process.exit(1); }
+    console.log(`ok: migrated ${basename(file)} -> ${pos[1]} (round-trip byte-identical, validated)`);
+    break;
+  }
+  case "sources-status": {
+    if (!pos[1]) die("usage: fmworld sources-status <world.json> <srcdir>");
+    const rebuilt = compileWorld(pos[1]);
+    const reser = serializeWorld(rebuilt);
+    const disk = readFileSync(file, "utf8");
+    if (reser === disk) {
+      console.log(`up to date: compiled sources match ${basename(file)}`);
+      break;
+    }
+    const jsonMtime = statSync(file).mtimeMs;
+    const srcMtime = newestMtime(pos[1]);
+    if (srcMtime > jsonMtime) {
+      console.error(`recompile needed: sources under ${pos[1]} are newer than ${basename(file)} - run "fmworld compile ${basename(file)} ${pos[1]}"`);
+    } else {
+      console.error(`drift: ${basename(file)} is newer than the sources - it looks hand-edited; recompiling will overwrite those edits`);
+    }
+    process.exit(1);
+    break;
+  }
   default:
     console.log(`fmworld — Formamorph world CLI
 
@@ -1514,6 +1710,12 @@ switch (cmd) {
   dict-edit <file> <entry-id> [--set k=v ...] [--unset k ...]
   dict-rm <file> <entry-id>
   dict-import-world <dictfile> --from-world <world.json>   (pull world dicts in)
+
+  # world sources: author content as small YAML files, compile to world json
+  split <world.json> <srcdir>             decompose a world into the source tree
+  compile <world.json> <srcdir>           assemble sources -> world json (validate fail-closed, .bak)
+  migrate <world.json> <srcdir>           split + verify round-trip is byte-identical
+  sources-status <world.json> <srcdir>    drift check (recompile-needed vs hand-edited JSON)
 
   config                            show resolved settings and their sources
 

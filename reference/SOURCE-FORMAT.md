@@ -1,0 +1,111 @@
+# World source format
+
+World content can be authored as many small, diffable source files and compiled
+into the single world JSON the app imports. This is the **authoring** layer; the
+compiled `<world>.json` remains the artifact the app consumes (and the thing
+`fmworld validate` gates).
+
+Owner ruling 2026-12-11 (`world-source-compile-tooling`, decisions D1–D6):
+YAML sources, hybrid granularity with folder organization, media referenced by
+path and inlined at compile, private source tree, compiled JSON stays the
+committed public artifact, drift-checked.
+
+## The round-trip contract
+
+`split` then `compile` reproduces the input world **byte-identically**. This is
+the gate that makes sources a lossless representation:
+
+```sh
+fmworld migrate <world.json> <srcdir>   # split + verify byte-identical
+fmworld compile <world.json> <srcdir>   # assemble sources -> world json
+fmworld sources-status <world.json> <srcdir>   # drift check
+```
+
+Byte-identity is achieved by preserving **key order** everywhere (the manifest's
+key order is the world's top-level key order; each node file preserves its own key
+order; per-folder `index.yaml` preserves array order) and **exact media bytes**
+(base64 decode→encode is lossless; webp inlines directly, png/jpg go through the
+`embed` cwebp flow).
+
+## Source tree layout
+
+```
+<srcdir>/
+  world.yaml              # manifest: top-level key order + where each collection lives
+  system/                 # world-level config + small collections (one file each)
+    overview.yaml         # worldOverview (prose as block scalars, thumbnail as image ref)
+    stats.yaml  statGroups.yaml  statUpdates.yaml  options.yaml  connections.yaml
+    traits.yaml  traitGroups.yaml  entityGroups.yaml  placeholders.yaml  placeholderGroups.yaml
+  locations/              # one file per node (folder collection)
+    index.yaml            # ordered node ids (array order is preserved)
+    <id>.yaml
+  entities/
+    index.yaml
+    <id>.yaml
+  dictionaries/
+    index.yaml
+    <id>.yaml
+  images/                 # extracted media (referenced by path, never inlined in sources)
+    thumbnail.webp
+    <nodeId>-<i>.webp
+```
+
+Folder collections (`locations`, `entities`, `dictionaries`) are the content-heavy
+ones edited per node, so they get one file per node under a folder. Everything else
+lives as a single YAML file under `system/`. Image references are **relative to the
+`<srcdir>` root** (e.g. `images/sarah-0.webp`), so the tree is self-contained.
+
+## world.yaml (the manifest)
+
+Keys are written in the world's **top-level key order**; each value is either a
+scalar (kept inline) or a source reference (a file path or a folder name):
+
+```yaml
+id: my-world
+version: 3.3.0
+worldOverview: system/overview.yaml
+stats: system/stats.yaml
+locations: locations          # folder collection
+connections: system/connections.yaml
+entities: entities
+# ... scalars inline: formamorphKind, format, appVersion, etc.
+```
+
+`compile` walks the manifest in key order, so the recompiled JSON's top-level key
+order matches the original exactly.
+
+## Prose and media conventions
+
+- **Multi-line prose** (systemPrompt, descriptions, dictionary values) is stored as
+  YAML **block scalars** (`|-`), so it stays readable and editable. Single-line
+  strings are quoted normally.
+- **Images never appear as base64 in sources.** A node's `images:` list holds path
+  strings (`images/<nodeId>-<i>.webp`); `worldOverview.thumbnail` holds a path
+  (`images/thumbnail.webp`) or `null`. `compile` inlines each referenced file into
+  the `data:image/webp;base64,...` URL the app expects.
+- **Array order is preserved** by `index.yaml` in each folder collection (world
+  arrays are narrative-ordered, not alphabetical).
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `fmworld split <world.json> <srcdir>` | Decompose a compiled world into the source tree. Idempotent. |
+| `fmworld compile <world.json> <srcdir>` | Assemble sources → world JSON. Runs `validate` **fail-closed** (an invalid world is never written) and keeps a rolling `.bak`. |
+| `fmworld migrate <world.json> <srcdir>` | `split` + recompile + verify byte-identical. The one-shot migration for an existing world; leaves the world JSON untouched. |
+| `fmworld sources-status <world.json> <srcdir>` | Drift check: *up to date*, *recompile needed* (sources newer), or *drift* (compiled JSON newer — looks hand-edited; recompiling would overwrite it). Exits non-zero when not up to date. |
+
+## Workflow
+
+1. Author/edit the YAML sources (or `split` an existing world to bootstrap).
+2. `fmworld compile <world.json> <srcdir>` — regenerates the compiled JSON
+   (validated, `.bak` kept).
+3. `fmworld validate <world.json>` — the handoff gate, unchanged.
+4. `fmworld sources-status` before committing, to catch hand-edits to the compiled
+   JSON that a future compile would clobber.
+
+## Privacy
+
+World sources carry the same content as the compiled world. Keep the source tree in
+a **private** repo (the work area's `sources/<world>/src/`); the compiled JSON in a
+public submodule is the only artifact that ships. The tooling itself is content-free.
