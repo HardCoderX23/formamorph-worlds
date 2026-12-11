@@ -103,7 +103,11 @@ function ensureStayRoutine(e, locId, locName) {
   if (typeof s.weight !== "number") s.weight = 1;
   s.schedule ||= [];
   if (!s.schedule.some((row) => row.action?.kind === "stay" && row.action.place === locId)) {
-    s.schedule.push({ id: `row-${e.id}-${locId}`, action: { kind: "stay", place: locId } });
+    // `time` is mandatory: the app's routine-time code reads row.time unguarded
+    // (`time === "allDay" ? -1 : time.start`), so a row without it crashes the game
+    // ("Cannot read properties of undefined (reading 'start')"). A placement stay
+    // holds all day, matching the app's own stay factory (time:"allDay").
+    s.schedule.push({ id: `row-${e.id}-${locId}`, time: "allDay", action: { kind: "stay", place: locId } });
   }
 }
 
@@ -249,6 +253,21 @@ function validate(w, { verbose = false } = {}) {
         if (!s.id) errs.push(`entity ${e.id || "?"} routine ${r.id}: start without id`);
         if (typeof s.weight !== "number") errs.push(`entity ${e.id || "?"} routine ${r.id} start ${s.id || "?"}: weight must be a number (routine weights are summed)`);
         if (!Array.isArray(s.schedule)) errs.push(`entity ${e.id || "?"} routine ${r.id} start ${s.id || "?"}: schedule must be an array (the app crashes the editor without it)`);
+        // schedule-row time contract (app 3.11.1 locationContext crash class): the
+        // routine-time code reads each row's `time` UNGUARDED (`e.time === "allDay"
+        // ? -1 : e.time.start`, plus nu/iu/ou/ru iterating `n.time.start/end`), so a
+        // row missing `time` crashes the game - "Cannot read properties of undefined
+        // (reading 'start')" - and a range missing `end` spins the slot loop forever.
+        // Well-formed worlds carry time:"allDay" or {start:number,end:number}.
+        for (const [i, row] of (s.schedule || []).entries()) {
+          const rid = (row && row.id) || `#${i}`;
+          const t = row && row.time;
+          if (t === undefined || t === null) {
+            errs.push(`entity ${e.id || "?"} routine ${r.id} start ${s.id}: schedule row ${rid} is missing \`time\` - the app reads time.start unguarded and crashes ("Cannot read properties of undefined (reading 'start')"); use "allDay" or {start,end}`);
+          } else if (t !== "allDay" && !(typeof t === "object" && typeof t.start === "number" && typeof t.end === "number")) {
+            errs.push(`entity ${e.id || "?"} routine ${r.id} start ${s.id}: schedule row ${rid} has a malformed \`time\` (must be "allDay" or {start:number,end:number})`);
+          }
+        }
       }
     }
   }

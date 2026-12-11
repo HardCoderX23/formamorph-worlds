@@ -850,3 +850,48 @@ test("split is idempotent", () => {
   run("split", file, srcdir);
   assert.equal(snap(), a, "re-running split should produce an identical tree");
 });
+
+// ---------- locationContext 'start' read-failure class (schedule-row time contract) ----------
+// The app's routine-time code (locationContext chunk: `e.time === "allDay" ? -1 :
+// e.time.start`, and nu/iu/ou/ru iterating `n.time.start/end`) reads each schedule
+// row's `time` UNGUARDED. A row without a valid `time` crashes the game with
+// "Cannot read properties of undefined (reading 'start')". Well-formed worlds carry
+// time:"allDay" or {start:number,end:number} (verified across external worlds).
+
+function worldWithScheduleRows(rows) {
+  const { dir, file, w } = tmpWorld();
+  const d = w();
+  const ent = (d.entities || []).find((e) => e.id === "pc-player") || (d.entities || [])[0];
+  ent.routines = [{
+    id: "rt-test", name: "Test Routine",
+    starts: [{ id: "st-test", place: "loc-start", weight: 1, schedule: rows }],
+  }];
+  writeWorld(file, d);
+  return { dir, file, w: () => JSON.parse(readFileSync(file, "utf8")) };
+}
+
+test("validate catches the schedule-row missing-`time` crash class", () => {
+  // the crash shape: a hand-authored {id, action} row with no time -> app reads time.start unguarded
+  const { file } = worldWithScheduleRows([{ id: "row-1", action: { kind: "stay", place: "loc-start" } }]);
+  const r = run("validate", file);
+  assert.equal(r.code, 1, "a schedule row without `time` must fail validate (app crash class)");
+  assert.match(r.err, /missing `time`/);
+  assert.match(r.err, /reading 'start'/);
+});
+
+test("validate accepts well-formed schedule-row time values", () => {
+  for (const time of ["allDay", { start: 0, end: 6 }, { start: 12, end: 18 }]) {
+    const { file } = worldWithScheduleRows([{ id: "row-1", time, action: { kind: "stay", place: "loc-start" } }]);
+    const r = run("validate", file);
+    assert.equal(r.code, 0, `time=${JSON.stringify(time)} should validate clean: ` + r.err);
+  }
+});
+
+test("validate catches malformed schedule-row time", () => {
+  for (const time of [{}, { start: "x", end: "y" }, "allDayy", 42]) {
+    const { file } = worldWithScheduleRows([{ id: "row-1", time, action: { kind: "stay", place: "loc-start" } }]);
+    const r = run("validate", file);
+    assert.equal(r.code, 1, `time=${JSON.stringify(time)} must fail validate`);
+    assert.match(r.err, /malformed `time`|missing `time`/);
+  }
+});

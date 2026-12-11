@@ -53,7 +53,7 @@ order; per-folder `index.yaml` preserves array order) and **exact media bytes**
 Folder collections (`locations`, `entities`, `dictionaries`) are the content-heavy
 ones edited per node, so they get one file per node under a folder. Everything else
 lives as a single YAML file under `system/`. Image references are **relative to the
-`<srcdir>` root** (e.g. `images/sarah-0.webp`), so the tree is self-contained.
+`<srcdir>` root** (e.g. `images/node-0.webp`), so the tree is self-contained.
 
 ## world.yaml (the manifest)
 
