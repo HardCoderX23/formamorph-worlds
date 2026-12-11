@@ -120,14 +120,21 @@ function saveWorld(path, w, { backup = true } = {}) {
 const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 const uuid = () => crypto.randomUUID();
 
+// two-tier persona model (decoded from the app bundle): `customPersona: true` marks the
+// default "you" entity; `persona: true` marks playable persona OPTIONS the player picks
+// from at world entry (the app builds the picker list from entities with .persona).
+// Worlds may carry either; multi-persona worlds typically ship options only.
+const personaDefault = (w) => (w.entities || []).find((e) => e.customPersona);
+const personaFirst = (w) => personaDefault(w) || (w.entities || []).find((e) => e.persona === true);
+
 function personaOf(w) {
-  const p = (w.entities || []).find((e) => e.customPersona);
-  if (!p) die("world has no customPersona entity");
+  const p = personaFirst(w);
+  if (!p) die("world has no persona entity (customPersona or persona:true)");
   return p;
 }
 
 function allStats(w) {
-  const p = (w.entities || []).find((e) => e.customPersona);
+  const p = personaFirst(w);
   return [...(w.stats || []), ...(p?.stats || [])];
 }
 
@@ -147,7 +154,7 @@ function stripMedia(o, kb = (s) => `<media ~${Math.round(s.length / 1024)} KB>`)
 // stat:<id> loc:<id> ent:<id> dict:<id> entry:<id> trait:<id> group:<id> opening:<id> update:<id> overview
 function resolve(w, sel) {
   const [kind, id] = sel.split(":");
-  const p = (w.entities || []).find((e) => e.customPersona);
+  const p = personaFirst(w);
   switch (kind) {
     case "overview": return w.worldOverview;
     case "stat": {
@@ -260,10 +267,14 @@ function validate(w, { verbose = false } = {}) {
   else if (starts.length > 1) warns.push(`${starts.length} starting locations (the app picks one at random — legal, but check intent)`);
 
   const personas = (w.entities || []).filter((e) => e.customPersona);
-  // bundled worlds carry exactly one persona entity; downloaded community worlds may
-  // ship none (the player is implicit), so zero is a warning and more than one is an error
-  if (personas.length === 0) warns.push("no customPersona entity (bundled worlds carry exactly one; the player persona drives trait groups and stats)");
+  const options = (w.entities || []).filter((e) => e.persona === true && !e.customPersona);
+  // bundled worlds carry exactly one default persona; multi-persona community worlds
+  // ship persona:true options instead (the player picks one at world entry); zero of
+  // either is a warning, multiple defaults an error
+  if (personas.length === 0 && options.length === 0) warns.push("no persona entity and no persona:true options (the player persona drives trait groups and stats)");
   else if (personas.length > 1) errs.push(`customPersona count = ${personas.length} (want exactly 1)`);
+  // a world with persona:true options but no default is legitimate (the player picks
+  // one at entry); lint reports it as info
   const p = personas[0];
   if (p) {
     // the app's trait-stat-no-target rule resolves a modifier statId against the
@@ -364,7 +375,7 @@ function yaml(obj, indent = 0) {
 }
 
 function summary(w) {
-  const p = (w.entities || []).find((e) => e.customPersona);
+  const p = personaFirst(w);
   const s = {
     world: w.worldOverview.name,
     version: w.version,
@@ -376,7 +387,7 @@ function summary(w) {
     },
     creation: (p?.traitGroups || []).map((g) => `${g.name} (${(p.traits || []).filter((t) => t.groupId === g.id).map((t) => t.name).join(" / ")})`),
     locations: (w.locations || []).map((l) => `${l.name}${l.parentId ? " (under " + (w.locations.find((x) => x.id === l.parentId)?.name || l.parentId) + ")" : ""}${l.isStarting ? " [start]" : ""}${l.images?.length ? " [img]" : ""}`),
-    entities: (w.entities || []).map((e) => `${e.name}${e.customPersona ? " [player]" : ""}${e.images?.length ? " [img]" : ""}`),
+    entities: (w.entities || []).map((e) => `${e.name}${e.customPersona ? " [player]" : e.persona === true ? " [persona option]" : ""}${e.images?.length ? " [img]" : ""}`),
     dictionaries: (w.dictionaries || []).map((d) => `${d.name}: ${(d.entries || []).filter((e) => e.constant).length} constant + ${(d.entries || []).filter((e) => !e.constant).length} keyed`),
     placeholders: (w.placeholders || []).map((x) => `${x.name} (${(x.values || []).length})`),
     openings: (w.worldOverview.openings || []).map((o) => `${o.id} [${o.kind}] w=${w.worldOverview.openingWeights?.[o.id]}`),
@@ -933,7 +944,9 @@ switch (cmd) {
   case "lint": {
     const w = loadWorld(file);
     const warns = [], infos = [];
-    const p = (w.entities || []).find((e) => e.customPersona);
+    const p = personaFirst(w);
+    const personaOpts = (w.entities || []).filter((e) => e.persona === true && !e.customPersona);
+    if (!personaDefault(w) && personaOpts.length) infos.push(`no default customPersona; ${personaOpts.length} playable persona option(s) - the player picks one at world entry`);
     // stats
     for (const s of allStats(w)) if (!(s.descriptors || []).length) warns.push(`stat ${s.id} has no descriptors`);
     for (const s of allStats(w)) {
@@ -1110,7 +1123,7 @@ switch (cmd) {
     if (!pos[1]) die("usage: fmworld refs <file> <selector>");
     const w = loadWorld(file);
     const [kind, id] = pos[1].split(":");
-    const p = (w.entities || []).find((e) => e.customPersona);
+    const p = personaFirst(w);
     const out = [];
     if (kind === "stat") {
       const s = allStats(w).find((x) => x.id === id);
@@ -1166,7 +1179,7 @@ switch (cmd) {
         lines.push(mx || my ? `${label}: ${k} media ${mediaKB(x)} -> ${mediaKB(y)}` : `${label}: ${k} changed`);
       }
     };
-    const persona = (w) => (w.entities || []).find((e) => e.customPersona);
+    const persona = personaFirst;
     const sections = [
       ["stat", (w) => [...(w.stats || []), ...(persona(w)?.stats || [])]],
       ["location", (w) => w.locations || []],

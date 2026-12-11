@@ -417,7 +417,14 @@ test("validate warns (not errors) on worlds without a persona entity", () => {
   writeWorld(file, d);
   const r = run("validate", file);
   assert.equal(r.code, 0, r.err);
-  assert.match(r.out, /no customPersona entity/);
+  assert.match(r.out, /no persona entity and no persona:true options/);
+  // persona:true options satisfy the requirement (multi-persona community worlds)
+  const d2 = w();
+  for (const e of d2.entities) { if (e.customPersona) { delete e.customPersona; e.persona = true; } }
+  writeWorld(file, d2);
+  const r2 = run("validate", file);
+  assert.equal(r2.code, 0, r2.err);
+  assert.match(run("lint", file).out, /playable persona option/);
 });
 
 test("validate rejects trait-group minPicks above maxPicks", () => {
