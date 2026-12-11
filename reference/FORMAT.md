@@ -96,7 +96,7 @@ flavor hints. Both ids must exist.
 
 `{id, name, type, kind, playerDescription, aiDescription, aiSummary, images[],
 imageTags, sound, model, aliases[], customPersona?, vrmPick?, stats?, traits?,
-traitGroups?, routines?, onMap?, knownIn?}`
+traitGroups?, routines?, locations?, onMap?, knownIn?, knownInPlaces?}`
 
 - `type` is a free-form label (`Person`, `Organization`, `AI`, `Creature`, …).
 - `kind` ∈ `generic` | `unique`.
@@ -104,7 +104,16 @@ traitGroups?, routines?, onMap?, knownIn?}`
   {kind: "default"}` binds the bundled 3D avatar.
 - `aiDescription` may use the `{{char}}` macro (replaced by the entity's name).
 - `aliases[]` help the AI match the entity when the player refers to it obliquely.
-- `routines` exists but bundled worlds barely use it; skip unless needed.
+- **Placement is entity-side, not location-side.** For `kind: unique|generic`
+  entities the app derives presence from `routines[]`: `starts[]` (`{id, place}`),
+  `schedule[]` rows whose `action.kind` is `stay` (one `place`), `wander`
+  (`places[]`), `patrol` (`stops[]`) or `away`, plus `traversable[]` (location
+  ids, unique entities only). Entities of other kinds read the entity's
+  `locations[]` array instead. `knownIn`/`knownInPlaces` only control what the AI
+  receives while the entity is not present; they never place it.
+- `locations[].entities` is **not** an app field — the app ignores it, so placement
+  written there never reaches the game or the bench. `fmworld place` and
+  `fmworld migrate-placement` write the fields the app actually reads.
 
 ## statUpdates
 

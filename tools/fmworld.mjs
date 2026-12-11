@@ -29,6 +29,56 @@ function parseArgs(argv) {
 }
 const f1 = (flags, k) => (flags[k] === true ? true : Array.isArray(flags[k]) ? flags[k][0] : undefined);
 
+// The app's placement model (mirror of the app bundle's WL/GL): for entities whose
+// kind is "unique"/"generic", presence comes from `routines` (starts, schedule rows,
+// traversable); other kinds read the entity-side `locations` array. `knownInPlaces`
+// always counts as presence. locations[].entities is NOT an app field - the app
+// ignores it, so placement written there never reaches the game or the bench.
+function entityPresence(w, e) {
+  const locIds = new Set((w.locations || []).map((l) => l.id));
+  if (e.kind !== "unique" && e.kind !== "generic") {
+    const bl = e.locations ?? [];
+    return { places: bl.filter((id) => locIds.has(id)), presence: bl };
+  }
+  const places = new Set();
+  const presence = new Set();
+  for (const r of e.routines ?? []) {
+    for (const s of r.starts ?? []) {
+      for (const p of s.place === "@playerStart" ? [...locIds] : [s.place]) {
+        presence.add(p);
+        if (locIds.has(p)) places.add(p);
+      }
+    }
+    for (const row of r.schedule ?? []) {
+      const a = row.action ?? {};
+      const ps = a.kind === "away" ? []
+        : a.kind === "stay" ? [a.place]
+        : a.kind === "wander" ? (a.places ?? []).map((x) => x.place)
+        : (a.stops ?? []).map((x) => x.place);
+      for (const p of ps) {
+        presence.add(p);
+        if (locIds.has(p)) places.add(p);
+      }
+    }
+    if (e.kind === "unique") for (const t of r.traversable ?? []) if (typeof t === "string") presence.add(t);
+  }
+  for (const p of e.knownInPlaces ?? []) presence.add(p);
+  return { places: [...places], presence: [...presence] };
+}
+const placeRoutineId = (locId) => `rt-place-${locId}`;
+function ensureStayRoutine(e, locId) {
+  (e.routines ||= []);
+  let r = e.routines.find((x) => x.id === placeRoutineId(locId));
+  if (!r) {
+    r = { id: placeRoutineId(locId), place: locId, starts: [], schedule: [], traversable: [] };
+    e.routines.push(r);
+  }
+  if (!(r.starts ?? []).some((s) => s.place === locId)) (r.starts ||= []).push({ id: `st-${e.id}-${locId}`, place: locId });
+  if (!(r.schedule ?? []).some((row) => row.action?.kind === "stay" && row.action.place === locId)) {
+    (r.schedule ||= []).push({ id: `row-${e.id}-${locId}`, action: { kind: "stay", place: locId } });
+  }
+}
+
 function loadWorld(path) {
   if (!existsSync(path)) die("no such file: " + path);
   try { return JSON.parse(readFileSync(path, "utf8")); }
@@ -594,7 +644,7 @@ switch (cmd) {
       if (f1(flags, "aliases")) e.aliases = f1(flags, "aliases").split(",").map((s) => s.trim());
       if (f1(flags, "persona")) { e.customPersona = true; e.stats ||= []; e.traitGroups ||= []; e.traits ||= []; }
       const at = f1(flags, "at");
-      if (at) { const loc = resolve(w, "loc:" + at); (loc.entities ||= []).push(id); }
+      if (at) ensureStayRoutine(e, resolve(w, "loc:" + at).id);
       (w.entities ||= []).push(e);
     });
     break;
@@ -754,12 +804,26 @@ switch (cmd) {
     mutate((w) => {
       const e = resolve(w, pos[1]);
       if (remove) {
-        for (const l of w.locations || []) l.entities = (l.entities || []).filter((x) => x !== e.id);
+        e.routines = (e.routines || []).filter((r) => !String(r.id).startsWith("rt-place-"));
         return;
       }
-      const loc = resolve(w, "loc:" + at);
-      (loc.entities ||= []);
-      if (!loc.entities.includes(e.id)) loc.entities.push(e.id);
+      ensureStayRoutine(e, resolve(w, "loc:" + at).id);
+    });
+    break;
+  }
+  case "migrate-placement": {
+    mutate((w) => {
+      let moved = 0;
+      for (const l of w.locations || []) {
+        for (const id of l.entities || []) {
+          const e = (w.entities || []).find((x) => x.id === id);
+          if (!e) continue;
+          ensureStayRoutine(e, l.id);
+          moved++;
+        }
+        if (!flags["keep-legacy"]) delete l.entities;
+      }
+      console.log(`migrated ${moved} placement(s) into entity routines` + (flags["keep-legacy"] ? "; kept locations[].entities" : "; removed locations[].entities"));
     });
     break;
   }
@@ -794,12 +858,16 @@ switch (cmd) {
       if ((g.minPicks ?? 0) >= 1 && !traits.some((t) => t.isDefault)) warns.push(`group ${g.id} requires picks but has no isDefault trait`);
       if (g.maxPicks !== undefined && traits.filter((t) => t.isDefault).length > g.maxPicks) warns.push(`group ${g.id}: ${traits.filter((t) => t.isDefault).length} defaults over maxPicks ${g.maxPicks}`);
     }
-    // entities: placement, aliases, summaries
-    const placedIn = (id) => (w.locations || []).filter((l) => (l.entities || []).includes(id)).map((l) => l.id);
+    // entities: placement (app model: routines / entity.locations), aliases, summaries
+    const presenceByLoc = new Set();
     for (const e of w.entities || []) {
       if (!e.imageTags) warns.push(`entity ${e.id} has no imageTags`);
       if (!e.customPersona && !e.aiSummary) infos.push(`entity ${e.id} has no aiSummary`);
-      if (!e.customPersona && placedIn(e.id).length === 0) warns.push(`entity ${e.id} (${e.name}) is placed in no location - it can never appear; use "fmworld place"`);
+      if (!e.customPersona) {
+        const { places, presence } = entityPresence(w, e);
+        for (const p of places) presenceByLoc.add(p);
+        if (!places.length && !presence.length) warns.push(`entity ${e.id} (${e.name}) is placed in no location - it can never appear; use "fmworld place"`);
+      }
       if (!e.customPersona && (e.aiDescription || "").length > 400 && !e.aiSummary) infos.push(`entity ${e.id} has a long aiDescription and no aiSummary`);
     }
     const aliasOwners = new Map();
@@ -823,11 +891,13 @@ switch (cmd) {
     // locations
     for (const l of w.locations || []) {
       if (!l.imageTags) warns.push(`location ${l.id} has no imageTags`);
-      if (!(l.entities || []).length) infos.push(`location ${l.id} (${l.name}) contains no entities`);
+      if (!presenceByLoc.has(l.id)) infos.push(`location ${l.id} (${l.name}) contains no entities`);
       const touched = (w.connections || []).some((c) => c.a === l.id || c.b === l.id);
       const kids = (w.locations || []).some((x) => x.parentId === l.id);
       if (!touched && !kids && !l.isStarting) warns.push(`location ${l.id} has no connections and no children`);
     }
+    const legacy = (w.locations || []).filter((l) => (l.entities || []).length);
+    if (legacy.length) infos.push(`locations[].entities present on ${legacy.length} location(s) but the app ignores that field (placement lives on entity.routines / entity.locations); run "fmworld migrate-placement"`);
     for (const c of w.connections || []) if (!(c.aToB?.hint || c.bToA?.hint)) warns.push(`connection ${c.id} has empty hints`);
     // statUpdates: the app resolver reads top-level stats only
     const topNames = new Set((w.stats || []).map((s) => s.name));
@@ -993,7 +1063,8 @@ switch (cmd) {
   add-entry <file> --dict D --id --name --keys k1,k2 --value V [--constant] [--position before|after]
   add-loc <file> --id --name [--parent L] [--start] [--player-desc --ai-desc --ai-summary --tags --x --y]
   add-ent <file> --id --name [--type Person] [--persona] [--at locId] [--player-desc --ai-desc --ai-summary --tags --aliases a,b]
-  place <file> <ent:selector> --at <locId> | --remove   (entity placement in locations)
+  place <file> <ent:selector> --at <locId> | --remove   (placement via entity routines)
+  migrate-placement <file> [--keep-legacy]              (move locations[].entities intent into entity routines)
   add-opening <file> --id --kind narration|action --text T --weight N
   add-update <file> --id --name --prompt P --stats a,b
   add-connection <file> --a locId --b locId [--hint-a TEXT] [--hint-b TEXT] [--id ID]

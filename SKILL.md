@@ -152,3 +152,7 @@ may want to tune in-app (names, thumbnails, tone of the systemPrompt).
   sessions; constant entries carry house rules and voice formats.
 - Placeholders randomize backstory *details*; trait groups set *mechanical* starting
   position. Use both: a "Blind Start" trait + placeholders gives a replayable origin.
+- Placement is entity-side: `unique`/`generic` entities are placed by `routines[]`
+  (stay/wander/patrol), other kinds by the entity's `locations[]`. The app ignores
+  `locations[].entities` entirely — use `fmworld place` / `fmworld migrate-placement`,
+  and trust `fmworld lint`'s placement warnings over hand-written location lists.

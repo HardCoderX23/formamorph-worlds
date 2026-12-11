@@ -68,6 +68,7 @@ fmworld validate myworld.json --verbose
 | Create | `add-stat`, `add-group`, `add-trait`, `add-dict`, `add-entry`, `add-loc`, `add-ent`, `add-opening`, `add-update`, `add-connection`, `add-placeholder`, `add-phvalue`, `scaffold` |
 | Update | `patch` (asserting search/replace, `--dry`), `edit <sel> --set/--set-json/--unset`, `set-group` |
 | Delete | `rm <sel> [--cascade]` with reference cleanup |
+| Placement | `place <sel> --at <locId> \| --remove` (stay-routines, the field the app reads), `migrate-placement` (move legacy `locations[].entities` intent into routines) |
 | Images | `gen` (ComfyUI), `embed` (compress + data-URLs), `pick` (reorder displayed image) |
 
 Selectors address every node type: `overview stat: loc: ent: dict: entry: trait: group:

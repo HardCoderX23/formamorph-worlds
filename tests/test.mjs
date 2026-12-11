@@ -347,12 +347,32 @@ test("place assigns and removes entity placement; lint mirrors app rules", () =>
   assert.match(r.out, /entity npc .*placed in no location/);
   assert.match(r.out, /info: location loc-start/);
   run("place", file, "ent:npc", "--at", "loc-start");
-  assert.deepEqual(w().locations[0].entities, ["npc"]);
+  const ent = w().entities.find((e) => e.id === "npc");
+  assert.equal(ent.routines.length, 1);
+  assert.equal(ent.routines[0].schedule[0].action.place, "loc-start");
   r = run("lint", file);
   assert.doesNotMatch(r.out, /placed in no location/);
+  assert.doesNotMatch(r.out, /info: location loc-start/);
   run("place", file, "ent:npc", "--remove");
-  assert.equal((w().locations[0].entities || []).length, 0);
+  assert.equal((w().entities.find((e) => e.id === "npc").routines || []).length, 0);
   assert.match(run("lint", file).out, /placed in no location/);
+});
+
+test("migrate-placement moves locations[].entities intent into entity routines", () => {
+  const { file, w } = tmpWorld();
+  const d = w();
+  d.entities.push({ id: "npc", name: "NPC", kind: "unique", customPersona: false, playerDescription: "", aiDescription: "", aiSummary: "", imageTags: "", stats: [], traitGroups: [], traits: [] });
+  d.locations[0].entities = ["npc"];
+  writeWorld(file, d);
+  assert.match(run("lint", file).out, /entity npc .*placed in no location/);
+  assert.match(run("lint", file).out, /ignores that field/);
+  const r = run("migrate-placement", file);
+  assert.match(r.out, /migrated 1 placement/);
+  assert.equal(w().entities.find((e) => e.id === "npc").routines.length, 1);
+  assert.equal(w().locations[0].entities, undefined);
+  const r2 = run("lint", file);
+  assert.doesNotMatch(r2.out, /placed in no location/);
+  assert.doesNotMatch(r2.out, /ignores that field/);
 });
 
 test("refs reports inbound references", () => {
