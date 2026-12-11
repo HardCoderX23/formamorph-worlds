@@ -1358,19 +1358,21 @@ switch (cmd) {
       ...(w.items || []).flatMap((it) => it.placeholders || []),
     ];
     const phIds = new Set(allPh.map((ph) => ph.id));
-    // F13: options[].onPins/offPins are pin sources. Validate them AND count
-    // them as pins, so option-gated placeholders are not false-reported unused.
-    // The app resolves a pin as `(valueId ? values.find(id).text : undefined) ??
+    // F13: validate options[].onPins/offPins (dangling refs + the pin-inversion
+    // class). They are NOT counted as a placeholder-usage channel: the app's
+    // World Doctor detector (bench rule u5/L8) counts only chips + trait
+    // placeholderPins, so a placeholder pinned only by an option ("element gate")
+    // is flagged unused by the app even though the runtime resolves the pin -
+    // fmworld mirrors that (see the placeholder-unused check below). The app
+    // resolves a pin as `(valueId ? values.find(id).text : undefined) ??
     // pin.value` - the referenced valueId's text WINS, the inline value is only
     // a dead fallback - so an inline value that disagrees with the referenced
     // value is the F1 pin-inversion class (e.g. a "Disable X" gate whose onPins
     // valueId points at the ENABLED variant): checking the box injects the
     // valueId text, not the inline one.
-    const optPinIds = new Set();
     for (const o of w.options || []) {
       for (const [state, pins] of [["onPins", o.onPins], ["offPins", o.offPins]]) {
         for (const pin of pins || []) {
-          optPinIds.add(pin.placeholderId);
           const ph = allPh.find((p) => p.id === pin.placeholderId);
           if (!ph) { warns.push(`option ${o.id} ${state}: placeholderId ${pin.placeholderId} does not exist (dangling pin)`); continue; }
           if (pin.valueId === undefined || pin.valueId === null) continue;
@@ -1396,13 +1398,27 @@ switch (cmd) {
     const chipMisses = new Set();
     for (const m of chipTexts.matchAll(CHIP_RE)) if (!phIds.has(m[1])) chipMisses.add(m[1]);
     if (chipMisses.size) warns.push(`chip-unknown-placeholder: prose references {{ph:...}} chips for ${chipMisses.size} unknown placeholder(s): ${[...chipMisses].slice(0, 5).join(", ")}`);
-    // placeholders defined but never referenced by a chip or a pin (app rule placeholder-unused)
+    // placeholders defined but never referenced by a chip or a trait pin (app rule
+    // placeholder-unused). Channels mirrored from the app detector (u5/L8): chips
+    // in prose + trait placeholderPins (world traits + entity traits). options.onPins
+    // is deliberately NOT a channel - the app flags option-only-pinned placeholders.
     const chipHits = new Set([...chipTexts.matchAll(CHIP_RE)].map((m) => m[1]));
+    // Option-pinned placeholders get an explanatory message: the app's bench ignores
+    // options.onPins/offPins as usage, so they are flagged even though the runtime
+    // resolves the pin (addresses F13's misleading-message concern without diverging
+    // from the app's detector). Used for the message only - NOT as a usage channel.
+    const optPinned = new Set();
+    for (const o of w.options || []) {
+      for (const pin of [...(o.onPins || []), ...(o.offPins || [])]) optPinned.add(pin.placeholderId);
+    }
     for (const ph of w.placeholders || []) {
       const pinned = [...(w.traits || []), ...(w.entities || []).flatMap((e) => e.traits || [])]
         .some((t) => (t.placeholderPins || []).some((pin) => pin.placeholderId === ph.id));
-      if (!chipHits.has(ph.id) && !pinned && !optPinIds.has(ph.id)) {
-        infos.push(`placeholder ${ph.id} (${ph.name}) is defined but never used (no {{ph:...}} chip references it and nothing pins it)`);
+      if (!chipHits.has(ph.id) && !pinned) {
+        const why = optPinned.has(ph.id)
+          ? "no {{ph:...}} chip references it and no trait pins it; it is pinned only via options.onPins/offPins, which the app's bench does not count as usage"
+          : "no {{ph:...}} chip references it and nothing pins it";
+        infos.push(`placeholder ${ph.id} (${ph.name}) is defined but never used (${why})`);
       }
     }
     const tagSeen = new Map();

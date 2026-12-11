@@ -684,7 +684,12 @@ function ph3(id, name, texts) {
   return { id, name, values: texts.map((t, i) => ({ id: "v" + i, text: t })) };
 }
 
-test("lint counts options.onPins/offPins as pin sources (F13 false-unused fix)", () => {
+test("lint does NOT count options.onPins/offPins as unused-check pin sources (app parity)", () => {
+  // The app's World Doctor detector counts only chips + trait placeholderPins as
+  // usage; options.onPins/offPins are NOT a channel, so a placeholder pinned only
+  // by an option ("element gate") is flagged unused - fmworld mirrors that. (The
+  // option pins are still validated for dangling refs + inversion by their own
+  // checks; this is only about the unused-channel set.)
   const { file, w } = tmpWorld();
   const d = w();
   d.placeholders = [
@@ -700,8 +705,9 @@ test("lint counts options.onPins/offPins as pin sources (F13 false-unused fix)",
   ];
   writeWorld(file, d);
   const out = run("lint", file).out;
-  assert.doesNotMatch(out, /ph-on .*never used/);
-  assert.doesNotMatch(out, /ph-off .*never used/);
+  // option-pinned (onPins OR offPins) placeholders ARE flagged - options are not a usage channel
+  assert.match(out, /ph-on .*never used/);
+  assert.match(out, /ph-off .*never used/);
   assert.match(out, /ph-unused .*never used/);
 });
 
@@ -893,5 +899,64 @@ test("validate catches malformed schedule-row time", () => {
     const r = run("validate", file);
     assert.equal(r.code, 1, `time=${JSON.stringify(time)} must fail validate`);
     assert.match(r.err, /malformed `time`|missing `time`/);
+  }
+});
+
+// ---------- placeholder-usage parity with the app bench detector ----------
+// The app's World Doctor `placeholder-unused` rule (app.asar 3.11.1, bench rule
+// u5/L8) flags a placeholder when NOTHING it counts references it. Its channels:
+//   - chips: {{ph:...}} in prose (s5/$ie text set)
+//   - trait placeholderPins: world traits + entity traits ONLY (L8)
+// It does NOT count options.onPins/offPins (options are not in L8) - so a
+// placeholder pinned only by an option (an "element gate") is flagged unused by
+// the app even though the runtime resolves the pin. fmworld lint must mirror this
+// so "lint red == app notification".
+
+function parityWorld() {
+  const { dir, file, w } = tmpWorld();
+  const d = w();
+  d.placeholders = [
+    { id: "ph-chip", name: "ChipRef", values: [{ id: "v1", text: "a" }, { id: "v2", text: "b" }] },
+    { id: "ph-traitpin", name: "TraitPinned", values: [{ id: "v1", text: "a" }, { id: "v2", text: "b" }] },
+    { id: "ph-optpin", name: "OptPinned", values: [{ id: "v1", text: "a" }, { id: "v2", text: "b" }] },
+  ];
+  d.worldOverview.systemPrompt += " resolves {{ph:ph-chip:world:v1}} inline";
+  d.traits = [{ id: "t-pin", name: "Pin Trait", placeholderPins: [{ placeholderId: "ph-traitpin", valueId: "v1" }] }];
+  // element-gate shape: pinned ONLY via options.onPins (the channel the app ignores)
+  d.options = [{ id: "opt-gate", name: "Disable Gate", type: "boolean", default: false,
+    onPins: [{ placeholderId: "ph-optpin", valueId: "v2", value: "b" }] }];
+  writeWorld(file, d);
+  return { dir, file, w: () => JSON.parse(readFileSync(file, "utf8")) };
+}
+
+test("lint placeholder-unused mirrors the app detector: options.onPins is NOT a usage channel", () => {
+  const { file } = parityWorld();
+  const out = run("lint", file).out;
+  // chip-referenced and trait-pinned placeholders are NOT flagged
+  assert.doesNotMatch(out, /ph-chip .*never used/);
+  assert.doesNotMatch(out, /ph-traitpin .*never used/);
+  // options-pinned-only placeholder IS flagged (app parity: the element-gate class)
+  assert.match(out, /ph-optpin .*never used/);
+});
+
+test("lint reproduces the app's 8-placeholder element-gate set shape", () => {
+  // mirrors a real world's element-gate setup: 4 unreferenced + 4 element-gate
+  // placeholders pinned only via options.onPins -> the app flags all 8; lint must too
+  const { dir, file } = tmpWorld();
+  const d = w0(file);
+  function w0() { return JSON.parse(readFileSync(file, "utf8")); }
+  d.placeholders = [];
+  for (const id of ["ph-a", "ph-b", "ph-c", "ph-d"]) d.placeholders.push({ id, name: id, values: [{ id: "v1", text: "x" }] });
+  const gates = ["alpha", "beta", "gamma", "delta"];
+  d.options = gates.map((el) => ({
+    id: "opt-el-" + el, name: "Disable " + el, type: "boolean", default: false,
+    onPins: [{ placeholderId: "ph-el-" + el, valueId: "v-dis", value: "disabled" }],
+  }));
+  for (const el of gates) d.placeholders.push({ id: "ph-el-" + el, name: el, values: [{ id: "v-dis", text: "disabled" }] });
+  writeWorld(file, d);
+  const out = run("lint", file).out;
+  // all 8 flagged: the 4 bare + the 4 element-gate (options-only pinning)
+  for (const id of ["ph-a", "ph-b", "ph-c", "ph-d", "ph-el-alpha", "ph-el-beta", "ph-el-gamma", "ph-el-delta"]) {
+    assert.match(out, new RegExp(id + " .*never used"), id + " should be flagged unused");
   }
 });
