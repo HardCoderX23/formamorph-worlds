@@ -411,7 +411,7 @@ test("validate requires the six app-mandatory collections and flags unknown top-
 });
 
 test("validate warns (not errors) on worlds without a persona entity", () => {
-  const { file, w } = tmpWorld();
+  const { dir, file, w } = tmpWorld();
   const d = w();
   d.entities = d.entities.filter((e) => !e.customPersona);
   writeWorld(file, d);
@@ -419,13 +419,14 @@ test("validate warns (not errors) on worlds without a persona entity", () => {
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /no persona entity and no persona:true options/);
   // persona:true options satisfy the requirement (multi-persona community worlds)
-  run("scaffold", file, "--name", "Test World");
-  const d2 = w();
+  const file2 = join(dir, "world2.json");
+  run("scaffold", file2, "--name", "Test World");
+  const d2 = JSON.parse(readFileSync(file2, "utf8"));
   for (const e of d2.entities) { if (e.customPersona) { delete e.customPersona; e.persona = true; } }
-  writeWorld(file, d2);
-  const r2 = run("validate", file);
+  writeFileSync(file2, JSON.stringify(d2, null, 2));
+  const r2 = run("validate", file2);
   assert.equal(r2.code, 0, r2.err);
-  assert.match(run("lint", file).out, /playable persona option/);
+  assert.match(run("lint", file2).out, /playable persona option/);
 });
 
 test("validate rejects trait-group minPicks above maxPicks", () => {
