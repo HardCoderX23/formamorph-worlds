@@ -358,6 +358,16 @@ test("place assigns and removes entity placement; lint mirrors app rules", () =>
   assert.match(run("lint", file).out, /placed in no location/);
 });
 
+test("quoteColor round-trips and unknown swatches warn", () => {
+  const { file, w } = tmpWorld();
+  run("add-ent", file, "--id", "n1", "--name", "N1", "--quote-color", "violet");
+  run("add-ent", file, "--id", "n2", "--name", "N2", "--quote-color", "auto");
+  assert.equal(w().entities.find((e) => e.id === "n1").quoteColor, "violet");
+  assert.equal(w().entities.find((e) => e.id === "n2").quoteColor, undefined);
+  run("add-ent", file, "--id", "n3", "--name", "N3", "--quote-color", "teal");
+  assert.match(run("lint", file).out, /quoteColor "teal" is not an app swatch/);
+});
+
 test("migrate-placement moves locations[].entities intent into entity routines", () => {
   const { file, w } = tmpWorld();
   const d = w();

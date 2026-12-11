@@ -96,7 +96,7 @@ flavor hints. Both ids must exist.
 
 `{id, name, type, kind, playerDescription, aiDescription, aiSummary, images[],
 imageTags, sound, model, aliases[], customPersona?, vrmPick?, stats?, traits?,
-traitGroups?, routines?, locations?, onMap?, knownIn?, knownInPlaces?}`
+traitGroups?, routines?, locations?, onMap?, knownIn?, knownInPlaces?, quoteColor?, pronouns?}`
 
 - `type` is a free-form label (`Person`, `Organization`, `AI`, `Creature`, …).
 - `kind` ∈ `generic` | `unique`.
@@ -104,6 +104,9 @@ traitGroups?, routines?, locations?, onMap?, knownIn?, knownInPlaces?}`
   {kind: "default"}` binds the bundled 3D avatar.
 - `aiDescription` may use the `{{char}}` macro (replaced by the entity's name).
 - `aliases[]` help the AI match the entity when the player refers to it obliquely.
+- `quoteColor` colors this entity's quotes in the narration. Values: `amber, green,
+  violet, rose, ocean, gold, lime, indigo, red, coral, brown, olive`; **Auto** means
+  the field is omitted and the app assigns one deterministically by entity index.
 - **Placement is entity-side, not location-side.** For `kind: unique|generic`
   entities the app derives presence from `routines[]`: `starts[]` (`{id, place}`),
   `schedule[]` rows whose `action.kind` is `stay` (one `place`), `wander`

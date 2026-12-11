@@ -66,6 +66,8 @@ function entityPresence(w, e) {
   return { places: [...places], presence: [...presence] };
 }
 const placeRoutineId = (locId) => `rt-place-${locId}`;
+// App swatch palette for entity.quoteColor (editor dropdown; "Auto" = field omitted).
+const QUOTE_COLORS = ["amber", "green", "violet", "rose", "ocean", "gold", "lime", "indigo", "red", "coral", "brown", "olive"];
 function ensureStayRoutine(e, locId) {
   (e.routines ||= []);
   let r = e.routines.find((x) => x.id === placeRoutineId(locId));
@@ -642,6 +644,8 @@ switch (cmd) {
         imageTags: f1(flags, "tags") || "", sound: null, model: null,
       };
       if (f1(flags, "aliases")) e.aliases = f1(flags, "aliases").split(",").map((s) => s.trim());
+      const qColor = f1(flags, "quote-color");
+      if (qColor && qColor !== "auto") e.quoteColor = qColor;
       if (f1(flags, "persona")) { e.customPersona = true; e.stats ||= []; e.traitGroups ||= []; e.traits ||= []; }
       const at = f1(flags, "at");
       if (at) ensureStayRoutine(e, resolve(w, "loc:" + at).id);
@@ -862,6 +866,7 @@ switch (cmd) {
     const presenceByLoc = new Set();
     for (const e of w.entities || []) {
       if (!e.imageTags) warns.push(`entity ${e.id} has no imageTags`);
+      if (e.quoteColor && !QUOTE_COLORS.includes(e.quoteColor)) warns.push(`entity ${e.id}: quoteColor "${e.quoteColor}" is not an app swatch (${QUOTE_COLORS.join(", ")}); Auto = omit the field`);
       if (!e.customPersona && !e.aiSummary) infos.push(`entity ${e.id} has no aiSummary`);
       if (!e.customPersona) {
         const { places, presence } = entityPresence(w, e);
@@ -1062,7 +1067,7 @@ switch (cmd) {
   add-dict <file> --id --name [--desc]
   add-entry <file> --dict D --id --name --keys k1,k2 --value V [--constant] [--position before|after]
   add-loc <file> --id --name [--parent L] [--start] [--player-desc --ai-desc --ai-summary --tags --x --y]
-  add-ent <file> --id --name [--type Person] [--persona] [--at locId] [--player-desc --ai-desc --ai-summary --tags --aliases a,b]
+  add-ent <file> --id --name [--type Person] [--persona] [--at locId] [--quote-color key|auto] [--player-desc --ai-desc --ai-summary --tags --aliases a,b]
   place <file> <ent:selector> --at <locId> | --remove   (placement via entity routines)
   migrate-placement <file> [--keep-legacy]              (move locations[].entities intent into entity routines)
   add-opening <file> --id --kind narration|action --text T --weight N
