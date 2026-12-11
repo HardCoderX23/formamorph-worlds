@@ -75,7 +75,7 @@ const WORLD_COLLECTIONS = [
   "placeholders", "placeholderGroups", "scripts", "tools", "items", "itemGroups",
   "slots", "bodies", "placements", "currencies", "effects", "effectGroups", "options",
 ];
-const WORLD_META_KEYS = ["id", "version"];
+const WORLD_META_KEYS = ["id", "version", "formamorphKind", "format", "appVersion"];
 // App weather kinds (game.weather.kinds in the bundle i18n).
 const WEATHER_KINDS = ["clear", "rain", "snow", "storm", "blizzard", "hail", "fog", "sandstorm", "ashfall", "fallingLeaves", "brightSun"];
 // Placeholder chips embedded in prose: {{ph:<placeholderId>:<scope>:<valueId>}}.
@@ -260,7 +260,10 @@ function validate(w, { verbose = false } = {}) {
   else if (starts.length > 1) warns.push(`${starts.length} starting locations (the app picks one at random — legal, but check intent)`);
 
   const personas = (w.entities || []).filter((e) => e.customPersona);
-  if (personas.length !== 1) errs.push(`customPersona count = ${personas.length} (want exactly 1)`);
+  // bundled worlds carry exactly one persona entity; downloaded community worlds may
+  // ship none (the player is implicit), so zero is a warning and more than one is an error
+  if (personas.length === 0) warns.push("no customPersona entity (bundled worlds carry exactly one; the player persona drives trait groups and stats)");
+  else if (personas.length > 1) errs.push(`customPersona count = ${personas.length} (want exactly 1)`);
   const p = personas[0];
   if (p) {
     const statIds = new Set((p.stats || []).map((s) => s.id));
@@ -300,18 +303,25 @@ function validate(w, { verbose = false } = {}) {
   const ow = w.worldOverview.openingWeights || {};
   for (const k of Object.keys(ow)) if (!opIds.has(k)) errs.push(`openingWeights: unknown opening ${k}`);
   for (const o of w.worldOverview.openings || []) {
-    if (!(o.id in ow)) errs.push(`opening ${o.id}: missing weight`);
+    if (!(o.id in ow)) warns.push(`opening ${o.id}: missing weight (the app falls back to a default pick)`);
     if (o.kind && !["action", "narration"].includes(o.kind)) errs.push(`opening ${o.id}: kind must be action|narration`);
   }
 
-  const mediaOk = (u) => typeof u === "string" && /^data:image\/(webp|png|jpeg);base64,/.test(u);
-  if (w.worldOverview.thumbnail != null && !mediaOk(w.worldOverview.thumbnail)) errs.push("worldOverview.thumbnail is not a data:image URL");
-  for (const l of w.locations || []) for (const im of l.images || []) if (!mediaOk(im.data)) errs.push(`location ${l.id}: image is not a data:image URL`);
-  for (const e of w.entities || []) for (const im of e.images || []) if (!mediaOk(im.data)) errs.push(`entity ${e.id}: image is not a data:image URL`);
+  // media references: embedded data URLs (bundled worlds), library mediaId objects and
+  // http(s) URLs (downloaded community worlds) are all legal; anything else is junk
+  const mediaOk = (ref) => {
+    if (typeof ref === "string") return /^(data:image\/(webp|png|jpeg);base64,|https?:\/\/)/.test(ref);
+    if (ref && typeof ref === "object") return typeof ref.mediaId === "string" || mediaOk(ref.data);
+    return false;
+  };
+  if (w.worldOverview.thumbnail != null && !mediaOk(w.worldOverview.thumbnail)) errs.push("worldOverview.thumbnail is not a data:image URL, http(s) URL or mediaId reference");
+  for (const l of w.locations || []) for (const im of l.images || []) if (!mediaOk(im)) errs.push(`location ${l.id}: image is not a data:image URL, http(s) URL or mediaId reference`);
+  for (const e of w.entities || []) for (const im of e.images || []) if (!mediaOk(im)) errs.push(`entity ${e.id}: image is not a data:image URL, http(s) URL or mediaId reference`);
 
   for (const d of w.dictionaries || []) for (const e of d.entries || []) {
     if (e.key !== undefined && !Array.isArray(e.key)) errs.push(`dict entry ${e.id}: key must be an array of strings`);
-    if (!e.key?.length && !e.constant) errs.push(`dict entry ${e.id} is inert: no keys and not constant, so it can never fire`);
+    // app rule dictionary-entry-inert: inert means neither key array has entries
+    if (!e.constant && !(e.key || []).some(Boolean) && !(e.secondaryKeys || []).some(Boolean)) errs.push(`dict entry ${e.id} is inert: no keys, no secondary keys and not constant, so it can never fire`);
     if (e.position && !["before", "after"].includes(e.position)) errs.push(`dict entry ${e.id}: position must be before|after`);
   }
 
@@ -684,6 +694,8 @@ switch (cmd) {
         constant: f1(flags, "constant") === true || flags.constant === true,
         position: f1(flags, "position") || "before",
       });
+      const sk = (f1(flags, "secondary-keys") || "").split(",").map((s) => s.trim()).filter(Boolean);
+      if (sk.length) book.entries[book.entries.length - 1].secondaryKeys = sk;
     });
     break;
   }
@@ -1018,10 +1030,13 @@ switch (cmd) {
       }
     }
     if (pairs.length) warns.push(`dictionary-keyword-substring: ${pairs.length} keyword(s) are substrings of another entry's keyword (one match activates both): ` + pairs.slice(0, 8).map(([a, b2, ka, kb]) => `${a}:${ka} ~ ${b2}:${kb}`).join(", ") + (pairs.length > 8 ? ` (+${pairs.length - 8} more)` : ""));
-    // dictionary: invalid regexes, disabled books
+    // dictionary: invalid regexes, disabled books, secondary keys without primary
     for (const d of w.dictionaries || []) {
       if (d.enabled === false) infos.push(`dictionary ${d.id} (${d.name}) is disabled - none of its entries fire`);
       for (const en of d.entries || []) {
+        if (!en.constant && !(en.key || []).some(Boolean) && (en.secondaryKeys || []).some(Boolean)) {
+          warns.push(`dictionary entry ${en.id} (${en.name}) has secondaryKeys but no primary key - it can never fire (app rule dictionary-secondary-without-primary)`);
+        }
         if (!en.useRegex) continue;
         for (const k of en.key || []) {
           try { new RegExp(String(k), en.caseSensitive ? "" : "i"); } catch { warns.push(`dictionary entry ${en.id}: keyword "${k}" is not a valid regex`); }
@@ -1030,20 +1045,6 @@ switch (cmd) {
     }
     // placeholders / openings / systemPrompt
     for (const ph of w.placeholders || []) if ((ph.values || []).length < 3) warns.push(`placeholder ${ph.id} has <3 values`);
-    const corpus = [
-      w.worldOverview.systemPrompt, w.worldOverview.readme, w.worldOverview.introReadme,
-      ...(w.worldOverview.openings || []).map((o) => o.text),
-      ...(w.locations || []).flatMap((l) => [l.playerDescription, l.aiDescription, l.aiSummary]),
-      ...(w.entities || []).flatMap((e) => [e.playerDescription, e.aiDescription, e.aiSummary]),
-      ...(w.dictionaries || []).flatMap((d) => (d.entries || []).flatMap((en) => [en.value, en.name])),
-      ...allStats(w).flatMap((s) => [s.description]),
-      ...(w.statUpdates || []).map((s) => s.prompt),
-    ].filter(Boolean).join("\n").toLowerCase();
-    for (const ph of w.placeholders || []) {
-      if (!corpus.includes(String(ph.name || "").toLowerCase()) && !corpus.includes(String(ph.id).toLowerCase())) {
-        infos.push(`placeholder ${ph.id} (${ph.name}) is defined but never used`);
-      }
-    }
     for (const o of w.worldOverview.openings || []) if (w.worldOverview.openingWeights?.[o.id] === 0) warns.push(`opening ${o.id} has weight 0`);
     if ((w.worldOverview.systemPrompt || "").length < 400) warns.push("systemPrompt under 400 chars");
     if (!(w.worldOverview.readme || "").trim() && !(w.worldOverview.introReadme || "").trim()) infos.push("world has no readme/introReadme - players get no onboarding text");
@@ -1073,6 +1074,15 @@ switch (cmd) {
     const chipMisses = new Set();
     for (const m of chipTexts.matchAll(CHIP_RE)) if (!phIds.has(m[1])) chipMisses.add(m[1]);
     if (chipMisses.size) warns.push(`chip-unknown-placeholder: prose references {{ph:...}} chips for ${chipMisses.size} unknown placeholder(s): ${[...chipMisses].slice(0, 5).join(", ")}`);
+    // placeholders defined but never referenced by a chip or a pin (app rule placeholder-unused)
+    const chipHits = new Set([...chipTexts.matchAll(CHIP_RE)].map((m) => m[1]));
+    for (const ph of w.placeholders || []) {
+      const pinned = [...(w.traits || []), ...(w.entities || []).flatMap((e) => e.traits || [])]
+        .some((t) => (t.placeholderPins || []).some((pin) => pin.placeholderId === ph.id));
+      if (!chipHits.has(ph.id) && !pinned) {
+        infos.push(`placeholder ${ph.id} (${ph.name}) is defined but never used (no {{ph:...}} chip references it and nothing pins it)`);
+      }
+    }
     const tagSeen = new Map();
     for (const n of [...(w.locations || []), ...(w.entities || [])]) {
       if (!n.imageTags) continue;

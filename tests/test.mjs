@@ -335,9 +335,11 @@ test("lint flags alias shapes and unused placeholders", () => {
   assert.match(r.out, /all-lowercase with no capitalized twin/);
   assert.match(r.out, /placeholder phx .*defined but never used/);
   run("place", file, "ent:n2", "--at", "loc-start");
+  // a plain name mention does NOT count as use; only a chip or a pin does
   run("edit", file, "ent:n2", "--set", "playerDescription=mentions Unused Thing near the gate");
-  const r2 = run("lint", file);
-  assert.doesNotMatch(r2.out, /defined but never used/);
+  assert.match(run("lint", file).out, /defined but never used/);
+  run("edit", file, "ent:n2", "--set", "playerDescription=carries {{ph:phx:world:v1}} near the gate");
+  assert.doesNotMatch(run("lint", file).out, /phx .*defined but never used/);
 });
 
 test("place assigns and removes entity placement; lint mirrors app rules", () => {
@@ -370,9 +372,10 @@ test("lint covers story-support rules: chips, regexes, thresholds, weather, boun
   const { file, w } = tmpWorld();
   // unknown placeholder chip in prose
   run("edit", file, "overview", "--set", "systemPrompt=Follow the {{ph:nope-1:world:x}} marker.");
-  // invalid regex entry
+  // invalid regex entry + secondaryKeys without a primary key
   run("add-dict", file, "--id", "dk", "--name", "DK");
   run("add-entry", file, "--dict", "dk", "--id", "e1", "--name", "A", "--keys", "[unclosed", "--value", "x");
+  run("add-entry", file, "--dict", "dk", "--id", "e2", "--name", "B", "--secondary-keys", "extra", "--value", "y");
   const dr = w();
   dr.dictionaries.find((d) => d.id === "dk").entries.find((e) => e.id === "e1").useRegex = true;
   writeWorld(file, dr);
@@ -385,6 +388,7 @@ test("lint covers story-support rules: chips, regexes, thresholds, weather, boun
   const out = run("lint", file).out;
   assert.match(out, /chip-unknown-placeholder.*nope-1/);
   assert.match(out, /not a valid regex/);
+  assert.match(out, /secondaryKeys but no primary key/);
   assert.match(out, /duplicate descriptor threshold/);
   assert.match(out, /starting value 200 sits above the top descriptor/);
 });
@@ -404,6 +408,16 @@ test("validate requires the six app-mandatory collections and flags unknown top-
   writeWorld(file, d2);
   r = run("validate", file);
   assert.match(r.out + r.err, /unknown top-level field\(s\): bodys/);
+});
+
+test("validate warns (not errors) on worlds without a persona entity", () => {
+  const { file, w } = tmpWorld();
+  const d = w();
+  d.entities = d.entities.filter((e) => !e.customPersona);
+  writeWorld(file, d);
+  const r = run("validate", file);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /no customPersona entity/);
 });
 
 test("validate rejects trait-group minPicks above maxPicks", () => {

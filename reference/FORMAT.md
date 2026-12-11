@@ -117,6 +117,12 @@ traitGroups?, routines?, locations?, onMap?, knownIn?, knownInPlaces?, quoteColo
   sky, blue, plum, magenta, pink, slate` (the 20-swatch app palette); **Auto** means
   the field is omitted and the app assigns one deterministically by entity index.
 
+## Media references
+
+Images and thumbnails may be embedded `data:image/(webp|png|jpeg);base64,` URLs
+(bundled worlds), `{"mediaId": "m-..."}` library references, or http(s) URLs
+(downloaded community worlds). `fmworld validate` accepts all three shapes.
+
 ## Placeholder chips
 
 Prose (descriptions, hints, dictionary values, stat-update prompts, openings,
