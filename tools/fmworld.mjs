@@ -266,13 +266,20 @@ function validate(w, { verbose = false } = {}) {
   else if (personas.length > 1) errs.push(`customPersona count = ${personas.length} (want exactly 1)`);
   const p = personas[0];
   if (p) {
-    const statIds = new Set((p.stats || []).map((s) => s.id));
+    // the app's trait-stat-no-target rule resolves a modifier statId against the
+    // owner's stats OR the global stats, so both tiers are valid targets
+    const statIds = new Set([...(p.stats || []).map((s) => s.id), ...(w.stats || []).map((s) => s.id)]);
     const tgIds = new Set((p.traitGroups || []).map((g) => g.id));
     for (const t of p.traits || []) {
       if (!tgIds.has(t.groupId)) errs.push(`trait ${t.id}: groupId ${t.groupId} not in persona traitGroups`);
       for (const m of t.modifiers || []) {
-        if (!statIds.has(m.statId)) errs.push(`trait ${t.id}: modifier statId ${m.statId} not a persona stat`);
-        if (!["value", "max", "regen", "starting", "min"].includes(m.facet)) errs.push(`trait ${t.id}: unknown modifier facet ${m.facet}`);
+        // modifiers are kinded: "stat" (statId/facet/amount) or e.g. "body" (pick);
+        // only stat modifiers carry a facet
+        const isStat = m.kind === "stat" || (m.kind === undefined && m.statId !== undefined);
+        if (isStat) {
+          if (m.statId && !statIds.has(m.statId)) errs.push(`trait ${t.id}: modifier statId ${m.statId} resolves to no stat (persona or global)`);
+          if (!["value", "max", "regen", "starting", "min"].includes(m.facet)) errs.push(`trait ${t.id}: unknown modifier facet ${m.facet}`);
+        }
       }
     }
     for (const g of p.traitGroups || []) {
@@ -978,8 +985,10 @@ switch (cmd) {
       const seen = new Set();
       const al = e.aliases || [];
       for (const a of al) {
+        const la = String(a).toLowerCase();
         if (seen.has(a)) infos.push(`alias self-duplicate on ${e.id}: "${a}"`);
-        seen.add(a);
+        else if (seen.has(la)) infos.push(`alias self-duplicate on ${e.id}: "${a}" (differs from an earlier alias only in case)`);
+        seen.add(la);
         if (/^(the|a|an)\s+/i.test(a)) warns.push(`alias-leading-article on ${e.id}: "${a}"`);
         if (a.toLowerCase() === String(e.name || "").toLowerCase()) infos.push(`alias "${a}" on ${e.id} repeats the entity's own name, which already matches on its own`);
         if (/\s/.test(a) && /[a-z]/.test(a) && a === a.toLowerCase() && !al.some((t) => t !== a && t.toLowerCase() === a.toLowerCase())) {
@@ -990,7 +999,10 @@ switch (cmd) {
         aliasOwners.set(a.toLowerCase(), owners);
       }
     }
-    for (const [a, owners] of aliasOwners) if (owners.length > 1) warns.push(`entity-match-collision: alias "${a}" on ${owners.join(", ")}`);
+    for (const [a, owners] of aliasOwners) {
+      const distinct = [...new Set(owners)];
+      if (distinct.length > 1) warns.push(`entity-match-collision: alias "${a}" on ${distinct.join(", ")}`);
+    }
     // locations
     for (const l of w.locations || []) {
       if (!l.imageTags) warns.push(`location ${l.id} has no imageTags`);
