@@ -49,6 +49,12 @@ Stat shape:
 }
 ```
 
+Optional stat fields the bundled/community worlds also use: `groupId` (stat group,
+see below), `order` (display sort), `noIncrease`/`noDecrease` (+`…Max` variants —
+clamp gates), `morphBindings` (`[{name}]` — drives a body/morph channel from the
+stat's normalized value; e.g. a "Breasts" stat swelling a morph), and
+`colorBindings` (same idea for color channels).
+
 ### Descriptor semantics (the trap)
 
 The runtime picks **the first descriptor in array order whose `threshold` is ≥ the
@@ -68,6 +74,25 @@ stat's percent value**, where percent = `(value - min) / (max - min) * 100`
 
 `hidden: true` hides the stat from the player's readout but the AI still sees it and
 its descriptors — use for narrator-only arcs (endgames, parallel transformations).
+
+## statGroups & placeholderGroups (organization)
+
+Both are flat id/name lists with optional `parentId` (tree) and `order` (display sort):
+
+```json
+{ "id": "sg-core", "name": "Core", "parentId": null, "order": 0 }
+```
+
+- Membership: a stat joins a stat group via `stat.groupId`; a placeholder joins a
+  placeholder group via `placeholder.groupId`. Members are sorted by `order`.
+- `parentId` nests groups (e.g. "Character" under "Blueprints"). `null` = top level.
+- `system`: the only defined value is `"blueprints"`. It marks the group as the
+  container for the app's blueprint feature (reusable stat/trait/placeholder
+  templates the player can promote into their persona). Worlds that don't use
+  blueprints simply omit `statGroups`/`placeholderGroups` entirely — both are
+  optional.
+- `fmworld lint` flags dangling `groupId`/`parentId` references and unknown
+  `system` values; `fmworld validate` does not (group membership is editorial).
 
 ## traits & traitGroups (character creation)
 
@@ -185,7 +210,10 @@ entry: `{id, enabled, name, key[string], value, constant, position}`.
 
 `{id, name, values[{id, text}]}` — randomized setup fragments (backstory options).
 Complementary to trait groups: traits set mechanical starting position, placeholders
-flavor the details.
+flavor the details. Optional fields: `groupId` (placeholder group), `roll` (reroll
+allowed), `ownerId` (an owning entity — placeholders may also live directly on
+entities or dictionaries as `placeholders[]`). Value text may itself contain chips;
+`fmworld lint` scans those for unknown placeholder references too.
 
 ## media
 

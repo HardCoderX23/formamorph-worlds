@@ -393,6 +393,22 @@ test("lint covers story-support rules: chips, regexes, thresholds, weather, boun
   assert.match(out, /starting value 200 sits above the top descriptor/);
 });
 
+test("lint flags dangling statGroup/placeholderGroup references", () => {
+  const { file, w } = tmpWorld();
+  const d = w();
+  d.statGroups = [{ id: "sg1", name: "Core", order: 0 }, { id: "sg2", name: "Child", parentId: "sg-missing", order: 1 }, { id: "sg3", name: "Bad", system: "widgets" }];
+  d.stats.push({ id: "stat1", name: "Stat1", type: "number", description: "", min: 0, max: 100, value: 10, starting: 10, regen: 0, thresholdUnit: "percent", groupId: "sg-missing2", descriptors: [{ id: "sd1", threshold: 50, description: "Mid" }] });
+  d.placeholderGroups = [{ id: "pg1", name: "P", parentId: "pg-nope" }];
+  (d.placeholders ||= []).push({ id: "ph1", name: "One", groupId: "pg-missing", values: [{ id: "v1", text: "a" }, { id: "v2", text: "b" }, { id: "v3", text: "c" }] });
+  writeWorld(file, d);
+  const out = run("lint", file).out;
+  assert.match(out, /stat stat1: groupId sg-missing2 matches no statGroup/);
+  assert.match(out, /statGroup sg2: parentId sg-missing matches no statGroup/);
+  assert.match(out, /statGroup sg3: unknown system value/);
+  assert.match(out, /placeholder ph1: groupId pg-missing matches no placeholderGroup/);
+  assert.match(out, /placeholderGroup pg1: parentId pg-nope matches no placeholderGroup/);
+});
+
 test("validate requires the six app-mandatory collections and flags unknown top-level fields", () => {
   const { file, w } = tmpWorld();
   const d = w();

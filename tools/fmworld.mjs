@@ -956,6 +956,24 @@ switch (cmd) {
       const ceiling = s.thresholdUnit === "raw" ? s.max : 100;
       if (top < ceiling) warns.push(`stat ${s.id}: descriptor coverage gap above ${top} (top of range is ${ceiling})`);
     }
+    // group references: statGroups/placeholderGroups are {id, name, system?, parentId?, order?}
+    // trees; stats link via stat.groupId, placeholders via placeholder.groupId
+    const sgIds = new Set((w.statGroups || []).map((g) => g.id));
+    const pgIds = new Set((w.placeholderGroups || []).map((g) => g.id));
+    for (const s of w.stats || []) {
+      if (s.groupId !== undefined && s.groupId !== null && !sgIds.has(s.groupId)) warns.push(`stat ${s.id}: groupId ${s.groupId} matches no statGroup`);
+    }
+    for (const g of w.statGroups || []) {
+      if (g.parentId != null && !sgIds.has(g.parentId)) warns.push(`statGroup ${g.id}: parentId ${g.parentId} matches no statGroup`);
+      if (g.system != null && g.system !== "blueprints") warns.push(`statGroup ${g.id}: unknown system value "${g.system}" (only "blueprints" is defined)`);
+    }
+    for (const ph of w.placeholders || []) {
+      if (ph.groupId != null && !pgIds.has(ph.groupId)) warns.push(`placeholder ${ph.id}: groupId ${ph.groupId} matches no placeholderGroup`);
+    }
+    for (const g of w.placeholderGroups || []) {
+      if (g.parentId != null && !pgIds.has(g.parentId)) warns.push(`placeholderGroup ${g.id}: parentId ${g.parentId} matches no placeholderGroup`);
+      if (g.system != null && g.system !== "blueprints") warns.push(`placeholderGroup ${g.id}: unknown system value "${g.system}" (only "blueprints" is defined)`);
+    }
     // stats: duplicate descriptor thresholds, uncovered starting values, percentage bounds.
     // With thresholdUnit "percent", descriptor thresholds are percentages OF MAX, so the
     // effective ceiling is max*top/100; the app's stat-percentage-bounds rule keys on
@@ -1095,6 +1113,8 @@ switch (cmd) {
       ...(w.connections || []).flatMap((c) => [c.aToB?.hint, c.bToA?.hint]),
       ...(w.dictionaries || []).flatMap((d) => (d.entries || []).flatMap((en) => [en.value, en.name])),
       ...(w.statUpdates || []).map((s) => s.prompt),
+      // chips inside placeholder values count too (app rule placeholder-dangling-reference)
+      ...(w.placeholders || []).flatMap((ph) => (ph.values || []).map((v) => v.text)),
     ].filter(Boolean).join("\n");
     const chipMisses = new Set();
     for (const m of chipTexts.matchAll(CHIP_RE)) if (!phIds.has(m[1])) chipMisses.add(m[1]);
