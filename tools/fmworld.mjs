@@ -577,6 +577,90 @@ function embedImages(w, flags) {
   console.log("embedded", n, "images");
 }
 
+// ---------- standalone dictionary files ----------
+// A Dictionary file is a reusable, world-independent lorebook asset in the
+// app's importable form (formamorphKind: "dictionary"). Structure reference:
+// the app's dictionary-file import (PRt) + a canonical exported book. Entries
+// carry the core trigger/payload fields (id, name, key[], value, position);
+// the app's NovelAI-lorebook compat fields (scanDepth, priority, extensions)
+// are OPTIONAL - the app applies its own defaults when they are absent.
+
+const DICT_KIND = "dictionary";
+const DICT_FORMAT = 1;
+
+function loadDict(path) {
+  if (!existsSync(path)) die("no such file: " + path);
+  try { return JSON.parse(readFileSync(path, "utf8")); }
+  catch (e) { die("invalid JSON in " + path + ": " + e.message); }
+}
+
+function saveDict(path, d, { backup = true } = {}) {
+  if (backup && existsSync(path)) copyFileSync(path, path + ".bak");
+  writeFileSync(path, JSON.stringify(d, null, 2) + "\n");
+}
+
+function validateDict(d) {
+  const errs = [], warns = [];
+  if (!d || typeof d !== "object" || Array.isArray(d)) {
+    errs.push("dictionary file must be a JSON object");
+    return { errs, warns };
+  }
+  if (d.formamorphKind !== DICT_KIND) {
+    errs.push(`formamorphKind must be "${DICT_KIND}" (got ${JSON.stringify(d.formamorphKind)}) - the app's dictionary import rejects other kinds`);
+  }
+  if (d.format === undefined) warns.push("format field missing (recommended: 1)");
+  if (typeof d.name !== "string" || !d.name.trim()) errs.push("name must be a non-empty string");
+  if (!Array.isArray(d.entries)) { errs.push("entries must be an array"); return { errs, warns }; }
+
+  const seenIds = new Set();
+  const seenKeys = new Map(); // lowercased keyword -> entry label
+  d.entries.forEach((e, i) => {
+    const at = `entry[${i}]${e && e.id ? " " + e.id : ""}`;
+    if (!e || typeof e !== "object") { errs.push(`${at}: not an object`); return; }
+    if (e.id !== undefined) {
+      if (typeof e.id !== "string" || !e.id.trim()) errs.push(`${at}: id must be a non-empty string`);
+      else if (seenIds.has(e.id)) errs.push(`${at}: duplicate entry id "${e.id}"`);
+      else seenIds.add(e.id);
+    }
+    if (typeof e.name !== "string" || !e.name.trim()) warns.push(`${at}: name missing/empty (display-only, but set it)`);
+    if (!Array.isArray(e.key)) errs.push(`${at}: key must be an array of strings`);
+    else {
+      const keys = e.key.filter((k) => typeof k === "string" && k.trim());
+      if (keys.length !== e.key.length) errs.push(`${at}: every key must be a non-empty string`);
+      if (keys.length === 0 && !e.constant) warns.push(`${at}: inert - empty key array and not constant, can never fire`);
+      if (e.useRegex) {
+        for (const k of keys) {
+          try { new RegExp(String(k), e.caseSensitive ? "" : "i"); }
+          catch { warns.push(`${at}: keyword "${k}" is not a valid regex`); }
+        }
+      }
+      for (const k of keys) {
+        const lk = k.toLowerCase();
+        if (seenKeys.has(lk)) warns.push(`${at}: keyword "${k}" is also used by ${seenKeys.get(lk)} (both fire on the same word)`);
+        else seenKeys.set(lk, e.id || at);
+      }
+    }
+    if (typeof e.value !== "string" || !e.value.trim()) warns.push(`${at}: value empty - nothing gets injected`);
+    if (e.position !== undefined && !["before", "after"].includes(e.position)) errs.push(`${at}: position must be before|after`);
+    if (e.secondaryKeys !== undefined && !Array.isArray(e.secondaryKeys)) errs.push(`${at}: secondaryKeys must be an array`);
+  });
+  return { errs, warns };
+}
+
+// world-embedded dictionary entry -> standalone dictionary entry. Keeps the
+// trigger/payload core, maps the formamorph-native flags the standalone format
+// also understands, and drops nothing the app would need.
+function dictEntryFromWorld(e) {
+  const out = { id: e.id, name: e.name, key: [...(e.key || [])], value: e.value, position: e.position || "after" };
+  if (e.constant) out.constant = true;
+  if (Array.isArray(e.secondaryKeys) && e.secondaryKeys.length) out.secondaryKeys = [...e.secondaryKeys];
+  if (e.useRegex) out.useRegex = true;
+  if (e.caseSensitive) out.caseSensitive = true;
+  if (e.matchWholeWords) out.matchWholeWords = true;
+  if (e.enabled === false) out.enabled = false;
+  return out;
+}
+
 // ---------- main ----------
 
 const [cmd, ...rest] = process.argv.slice(2);
@@ -591,6 +675,16 @@ function mutate(fn) {
   const { errs } = validate(w);
   if (errs.length) { console.error("post-change validation failed:\n" + errs.join("\n")); process.exit(1); }
   saveWorld(file, w, { backup: !flags["no-backup"] });
+  console.log("ok: " + basename(file) + " updated (backup at " + basename(file) + ".bak)");
+}
+
+// same contract for standalone dictionary files: mutate -> re-validate -> rolling .bak
+function mutateDict(fn) {
+  const d = loadDict(file);
+  fn(d);
+  const { errs } = validateDict(d);
+  if (errs.length) { console.error("post-change validation failed:\n" + errs.join("\n")); process.exit(1); }
+  saveDict(file, d, { backup: !flags["no-backup"] });
   console.log("ok: " + basename(file) + " updated (backup at " + basename(file) + ".bak)");
 }
 
@@ -1226,6 +1320,125 @@ switch (cmd) {
   }
   case "gen": genImages(loadWorld(file), flags); break;
   case "embed": mutate((w) => embedImages(w, flags)); break;
+
+  // ---- standalone dictionary files ----
+  case "dict-new": {
+    if (existsSync(file)) die(`refusing to overwrite existing file: ${file}`);
+    const d = {
+      formamorphKind: DICT_KIND,
+      format: DICT_FORMAT,
+      name: f1(flags, "name") || die("--name required"),
+      author: f1(flags, "author") || "",
+      description: f1(flags, "desc") || "",
+      tags: (f1(flags, "tags") || "").split(",").map((s) => s.trim()).filter(Boolean),
+      entries: [],
+    };
+    saveDict(file, d, { backup: false });
+    console.log(`ok: ${basename(file)} created (${DICT_KIND} dictionary)`);
+    break;
+  }
+  case "dict-validate": {
+    const d = loadDict(file);
+    const { errs, warns } = validateDict(d);
+    warns.forEach((x) => console.log("warn: " + x));
+    if (errs.length) { console.error("ERRORS:\n" + errs.join("\n")); process.exit(1); }
+    console.log(`valid: ${file} (${(d.entries || []).length} entries)`);
+    break;
+  }
+  case "dict-lint": {
+    const d = loadDict(file);
+    const { errs, warns } = validateDict(d);
+    const infos = [];
+    // keyword-substring pairs (app rule dictionary-keyword-substring): one match activates both
+    const entries = d.entries || [];
+    const pairs = [];
+    for (const a of entries) {
+      if (a.useRegex || a.matchWholeWords) continue;
+      for (const ka of a.key || []) {
+        if (typeof ka !== "string" || ka.length < 3) continue;
+        for (const b of entries) {
+          if (b === a || b.useRegex || b.matchWholeWords) continue;
+          for (const kb of b.key || []) {
+            if (typeof kb !== "string" || kb === ka) continue;
+            if (ka.toLowerCase().includes(kb.toLowerCase()) || kb.toLowerCase().includes(ka.toLowerCase())) {
+              pairs.push(`${a.id || "?"}:${ka} ~ ${b.id || "?"}:${kb}`);
+            }
+          }
+        }
+      }
+    }
+    if (pairs.length) warns.push(`dictionary-keyword-substring: ${pairs.length} keyword pair(s) overlap as substrings: ` + pairs.slice(0, 8).join(", ") + (pairs.length > 8 ? ` (+${pairs.length - 8} more)` : ""));
+    warns.forEach((x) => console.log("warn: " + x));
+    for (const x of infos) console.log("info: " + x);
+    if (errs.length) { console.error("ERRORS:\n" + errs.join("\n")); process.exit(1); }
+    if (flags.strict && warns.length) process.exit(1);
+    if (!warns.length) console.log("lint: no warnings");
+    break;
+  }
+  case "dict-add": {
+    const id = f1(flags, "id") || slug(f1(flags, "name") || die("--id or --name required"));
+    const name = f1(flags, "name") || die("--name required");
+    const keys = (f1(flags, "keys") || "").split(",").map((s) => s.trim()).filter(Boolean);
+    if (!keys.length && !flags.constant) die("--keys required (unless --constant)");
+    const value = f1(flags, "value") ?? die("--value required");
+    mutateDict((d) => {
+      (d.entries ||= []);
+      if (d.entries.some((e) => e.id === id)) die(`entry ${id} already exists`);
+      const e = { id, name, key: keys, value, position: f1(flags, "position") || "after" };
+      if (flags.constant) e.constant = true;
+      const sk = (f1(flags, "secondary-keys") || "").split(",").map((s) => s.trim()).filter(Boolean);
+      if (sk.length) e.secondaryKeys = sk;
+      if (flags["use-regex"]) { e.useRegex = true; if (flags["case-sensitive"]) e.caseSensitive = true; }
+      if (flags["match-whole-words"]) e.matchWholeWords = true;
+      const pri = f1(flags, "priority"); if (pri !== undefined) e.priority = Number(pri);
+      const sd = f1(flags, "scan-depth"); if (sd !== undefined) e.scanDepth = Number(sd);
+      d.entries.push(e);
+    });
+    break;
+  }
+  case "dict-edit": {
+    if (!pos[1]) die("usage: fmworld dict-edit <file> <entry-id> [--set k=v ...] [--unset k ...]");
+    mutateDict((d) => {
+      const e = (d.entries || []).find((x) => x.id === pos[1]) || die(`no entry ${pos[1]}`);
+      for (const kv of flags.set || []) {
+        const [k, ...r] = kv.split("=");
+        let val; try { val = JSON.parse(r.join("=")); } catch { val = r.join("="); }
+        e[k] = val;
+      }
+      for (const k of flags.unset || []) delete e[k];
+    });
+    break;
+  }
+  case "dict-rm": {
+    if (!pos[1]) die("usage: fmworld dict-rm <file> <entry-id>");
+    mutateDict((d) => {
+      const i = (d.entries || []).findIndex((x) => x.id === pos[1]);
+      if (i < 0) die(`no entry ${pos[1]}`);
+      d.entries.splice(i, 1);
+    });
+    break;
+  }
+  case "dict-import-world": {
+    // pull a world's dictionaries[] entries into a standalone dictionary file
+    const wpath = f1(flags, "from-world") || die("--from-world <world.json> required");
+    const w = loadWorld(wpath);
+    if (!(w.dictionaries || []).length) die(`world ${wpath} has no dictionaries`);
+    mutateDict((d) => {
+      (d.entries ||= []);
+      const have = new Set(d.entries.map((e) => e.id));
+      let added = 0, skipped = 0;
+      for (const book of w.dictionaries) {
+        for (const e of book.entries || []) {
+          if (have.has(e.id)) { skipped++; continue; }
+          d.entries.push(dictEntryFromWorld(e));
+          have.add(e.id);
+          added++;
+        }
+      }
+      console.log(`imported ${added} entries from ${basename(wpath)} (${skipped} duplicate ids skipped)`);
+    });
+    break;
+  }
   default:
     console.log(`fmworld — Formamorph world CLI
 
@@ -1265,6 +1478,18 @@ switch (cmd) {
         [--outdir DIR] [--prompt key=text] [--ref key=/path.png] [--denoise N]
         [--seed N] [--steps N] [--cfg N] [--sampler N] [--neg TEXT] [--style TEXT]
   embed <file> --from DIR --map "key=file.webp,..." [--quality Q] [--append]
+
+  # standalone Dictionary files (reusable lorebooks, formamorphKind: dictionary)
+  dict-new <file> --name NAME [--author A] [--desc D] [--tags t1,t2]
+  dict-validate <file>                schema gate (same contract as world validate)
+  dict-lint <file> [--strict]         quality warnings (substring keys, inert, regex)
+  dict-add <file> --id --name --keys k1,k2 --value V [--position before|after]
+            [--constant] [--secondary-keys a,b] [--use-regex] [--case-sensitive]
+            [--match-whole-words] [--priority N] [--scan-depth N]
+  dict-edit <file> <entry-id> [--set k=v ...] [--unset k ...]
+  dict-rm <file> <entry-id>
+  dict-import-world <dictfile> --from-world <world.json>   (pull world dicts in)
+
   config                            show resolved settings and their sources
 
 Mutating commands validate after the change and keep <file>.bak.`);

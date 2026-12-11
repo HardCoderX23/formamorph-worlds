@@ -546,3 +546,131 @@ test("add-loc rejects dangling parent at validation time", () => {
   assert.equal(r.code, 1);
   assert.match(r.err, /parentId/);
 });
+// ---------- standalone dictionary files ----------
+
+function tmpDict(name = "Test Dictionary") {
+  const dir = mkdtempSync(join(tmpdir(), "fmd-"));
+  const file = join(dir, "dict.json");
+  const r = run("dict-new", file, "--name", name);
+  assert.equal(r.code, 0, "dict-new failed: " + r.err);
+  return { dir, file, d: () => JSON.parse(readFileSync(file, "utf8")) };
+}
+
+test("dict-new scaffolds a valid dictionary", () => {
+  const { file, d } = tmpDict("My Book");
+  assert.equal(d().formamorphKind, "dictionary");
+  assert.equal(d().name, "My Book");
+  assert.deepEqual(d().entries, []);
+  const r = run("dict-validate", file);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /valid:/);
+});
+
+test("dict-new refuses to overwrite", () => {
+  const { file } = tmpDict();
+  const r = run("dict-new", file, "--name", "Again");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /refusing to overwrite/);
+});
+
+test("dict-validate rejects a wrong formamorphKind", () => {
+  const { file, d } = tmpDict();
+  const obj = d();
+  obj.formamorphKind = "world";
+  writeFileSync(file, JSON.stringify(obj));
+  const r = run("dict-validate", file);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /formamorphKind/);
+});
+
+test("dict-add appends, re-validates, and keeps a .bak", () => {
+  const { file, d } = tmpDict();
+  const r = run("dict-add", file, "--id", "e1", "--name", "Alpha", "--keys", "alpha,alphabet", "--value", "Definition of alpha.");
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /updated \(backup/);
+  assert.equal(d().entries.length, 1);
+  assert.equal(d().entries[0].id, "e1");
+  assert.deepEqual(d().entries[0].key, ["alpha", "alphabet"]);
+  assert.equal(d().entries[0].position, "after");
+  // backup exists (readFileSync throws if missing)
+  assert.ok(readFileSync(file + ".bak", "utf8").length > 0);
+});
+
+test("dict-add rejects a duplicate id", () => {
+  const { file } = tmpDict();
+  run("dict-add", file, "--id", "e1", "--name", "Alpha", "--keys", "alpha", "--value", "x");
+  const r = run("dict-add", file, "--id", "e1", "--name", "Beta", "--keys", "beta", "--value", "y");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /already exists/);
+});
+
+test("dict-add rejects empty keys without --constant", () => {
+  const { file } = tmpDict();
+  const r = run("dict-add", file, "--id", "e1", "--name", "X", "--value", "y");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /--keys required/);
+});
+
+test("dict-add --constant allows no keys", () => {
+  const { file, d } = tmpDict();
+  const r = run("dict-add", file, "--id", "always", "--name", "Always", "--value", "always on", "--constant");
+  assert.equal(r.code, 0, r.err);
+  assert.equal(d().entries[0].constant, true);
+  assert.equal(run("dict-validate", file).code, 0);
+});
+
+test("dict-add fails post-change validation on a bad position", () => {
+  const { file } = tmpDict();
+  const r = run("dict-add", file, "--id", "e1", "--name", "X", "--keys", "x", "--value", "y", "--position", "sideways");
+  assert.equal(r.code, 1);
+  assert.match(r.err, /position must be before\|after/);
+});
+
+test("dict-edit sets and unsets fields", () => {
+  const { file, d } = tmpDict();
+  run("dict-add", file, "--id", "e1", "--name", "Alpha", "--keys", "alpha", "--value", "old");
+  let r = run("dict-edit", file, "e1", "--set", "value=new", "--set", "position=before");
+  assert.equal(r.code, 0, r.err);
+  assert.equal(d().entries[0].value, "new");
+  assert.equal(d().entries[0].position, "before");
+  r = run("dict-edit", file, "e1", "--unset", "position");
+  assert.equal(r.code, 0, r.err);
+  assert.equal(d().entries[0].position, undefined);
+});
+
+test("dict-rm removes an entry", () => {
+  const { file, d } = tmpDict();
+  run("dict-add", file, "--id", "e1", "--name", "Alpha", "--keys", "alpha", "--value", "x");
+  run("dict-add", file, "--id", "e2", "--name", "Beta", "--keys", "beta", "--value", "y");
+  const r = run("dict-rm", file, "e1");
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(d2ids(file), ["e2"]);
+  const rm = run("dict-rm", file, "nope");
+  assert.equal(rm.code, 1);
+});
+function d2ids(file) { return JSON.parse(readFileSync(file, "utf8")).entries.map((e) => e.id); }
+
+test("dict-lint flags substring keyword pairs", () => {
+  const { file } = tmpDict();
+  run("dict-add", file, "--id", "a", "--name", "A", "--keys", "cat", "--value", "x");
+  run("dict-add", file, "--id", "b", "--name", "B", "--keys", "catch", "--value", "y");
+  const r = run("dict-lint", file);
+  assert.match(r.out, /dictionary-keyword-substring/);
+});
+
+test("dict-import-world pulls a world's dictionaries into the dict file", () => {
+  const { file: wf } = tmpWorld();
+  run("add-dict", wf, "--id", "dk", "--name", "DK");
+  run("add-entry", wf, "--dict", "dk", "--id", "we1", "--name", "World Entry", "--keys", "wkey", "--value", "from the world");
+  const { file: df, d } = tmpDict("Imported");
+  const r = run("dict-import-world", df, "--from-world", wf);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /imported 1 entries/);
+  assert.equal(d().entries.length, 1);
+  assert.equal(d().entries[0].id, "we1");
+  assert.deepEqual(d().entries[0].key, ["wkey"]);
+  // re-import skips duplicates
+  const r2 = run("dict-import-world", df, "--from-world", wf);
+  assert.match(r2.out, /0 duplicate|1 duplicate/);
+  assert.equal(d().entries.length, 1);
+});
