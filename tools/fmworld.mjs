@@ -67,22 +67,39 @@ function entityPresence(w, e) {
   return { places: [...places], presence: [...presence] };
 }
 const placeRoutineId = (locId) => `rt-place-${locId}`;
+// The app's canonical world schema: 24 top-level collections (its editor store and
+// serializer); anything else in the file is a typo the app silently drops.
+const WORLD_COLLECTIONS = [
+  "worldOverview", "stats", "statGroups", "locations", "connections", "entities",
+  "entityGroups", "traits", "traitGroups", "statUpdates", "dictionaries",
+  "placeholders", "placeholderGroups", "scripts", "tools", "items", "itemGroups",
+  "slots", "bodies", "placements", "currencies", "effects", "effectGroups", "options",
+];
+const WORLD_META_KEYS = ["id", "version"];
+// App weather kinds (game.weather.kinds in the bundle i18n).
+const WEATHER_KINDS = ["clear", "rain", "snow", "storm", "blizzard", "hail", "fog", "sandstorm", "ashfall", "fallingLeaves", "brightSun"];
+// Placeholder chips embedded in prose: {{ph:<placeholderId>:<scope>:<valueId>}}.
+const CHIP_RE = /\{\{ph:([^:}]+)(?::[^}]*)?\}\}/g;
 // App swatch palette for entity.quoteColor (editor dropdown; "Auto" = field omitted).
 // Source: eBt in app.asar 3.11.0 (20 swatches); re-derive if the app is upgraded.
 const QUOTE_COLORS = ["amber", "green", "violet", "rose", "ocean", "gold", "lime", "indigo", "red", "coral", "brown", "olive", "emerald", "teal", "sky", "blue", "plum", "magenta", "pink", "slate"];
-function ensureStayRoutine(e, locId) {
+function ensureStayRoutine(e, locId, locName) {
   (e.routines ||= []);
   let r = e.routines.find((x) => x.id === placeRoutineId(locId));
   if (!r) {
-    r = { id: placeRoutineId(locId), name: "", starts: [] };
+    // the app reads routine.name unguarded (charAt) whenever an entity carries more
+    // than one routine, so name must always be a string
+    r = { id: placeRoutineId(locId), name: locName ? `At ${locName}` : placeRoutineId(locId), starts: [] };
     e.routines.push(r);
   }
+  if (typeof r.name !== "string") r.name = "";
   r.starts ||= [];
   let s = r.starts.find((x) => x.place === locId);
   if (!s) {
     s = { id: `st-${e.id}-${locId}`, place: locId, weight: 1, schedule: [] };
     r.starts.push(s);
   }
+  if (typeof s.weight !== "number") s.weight = 1;
   s.schedule ||= [];
   if (!s.schedule.some((row) => row.action?.kind === "stay" && row.action.place === locId)) {
     s.schedule.push({ id: `row-${e.id}-${locId}`, action: { kind: "stay", place: locId } });
@@ -160,7 +177,19 @@ function resolve(w, sel) {
       }
       die(`no placeholder value ${id}`);
     }
-    default: die(`unknown selector kind: ${kind}`);
+    default: {
+      // every remaining schema collection is addressable by a short selector kind:
+      // statgrp, entgrp, phgrp, script, tool, item, itemgrp, slot, body,
+      // placement, currency, effect, effectgrp, option
+      const key = {
+        statgrp: "statGroups", entgrp: "entityGroups", phgrp: "placeholderGroups",
+        script: "scripts", tool: "tools", item: "items", itemgrp: "itemGroups",
+        slot: "slots", body: "bodies", placement: "placements", currency: "currencies",
+        effect: "effects", effectgrp: "effectGroups", option: "options",
+      }[kind];
+      if (!key) die(`unknown selector kind: ${kind}`);
+      return (w[key] || []).find((x) => x.id === id) || die(`no ${key} ${id}`);
+    }
   }
 }
 
@@ -185,13 +214,32 @@ function validate(w, { verbose = false } = {}) {
   if (!w.version) warns.push("no version field (treated as legacy on import)");
   if (!w.worldOverview?.name) errs.push("worldOverview.name missing");
 
+  // top-level schema completeness: the app requires six collections on import and
+  // silently drops anything outside the 24 known collections (typos vanish on save)
+  for (const k of ["worldOverview", "stats", "locations", "entities", "traits", "statUpdates"]) {
+    if (w[k] === undefined) errs.push(`required top-level field missing: ${k} (the app refuses to import a world without it)`);
+  }
+  const known = new Set([...WORLD_COLLECTIONS, ...WORLD_META_KEYS]);
+  const unknownKeys = Object.keys(w).filter((k) => !known.has(k));
+  if (unknownKeys.length) warns.push(`unknown top-level field(s): ${unknownKeys.join(", ")} (not part of the world schema; the app ignores or drops them)`);
+
+  // trait-group pick bounds (app bench: trait-group-min-above-max is an error)
+  for (const g of (w.entities || []).flatMap((e) => e.traitGroups || [])) {
+    if (g.maxPicks !== undefined && (g.minPicks ?? 0) > g.maxPicks) {
+      errs.push(`trait group ${g.id}: minPicks ${g.minPicks} above maxPicks ${g.maxPicks}`);
+    }
+  }
+
   // routine shape: the app's bench reads starts[].schedule unguarded, so a start
-  // without a schedule array crashes the editor while opening the world
+  // without a schedule array crashes the editor while opening the world; the
+  // presence UI reads routine.name unguarded (charAt) for multi-routine entities
   for (const e of w.entities || []) {
     for (const r of e.routines || []) {
       if (!r.id) errs.push(`entity ${e.id || "?"}: routine without id`);
+      if (typeof r.name !== "string") errs.push(`entity ${e.id || "?"} routine ${r.id || "?"}: name must be a string (the editor crashes on undefined names for multi-routine entities)`);
       for (const s of r.starts || []) {
         if (!s.id) errs.push(`entity ${e.id || "?"} routine ${r.id}: start without id`);
+        if (typeof s.weight !== "number") errs.push(`entity ${e.id || "?"} routine ${r.id} start ${s.id || "?"}: weight must be a number (routine weights are summed)`);
         if (!Array.isArray(s.schedule)) errs.push(`entity ${e.id || "?"} routine ${r.id} start ${s.id || "?"}: schedule must be an array (the app crashes the editor without it)`);
       }
     }
@@ -668,7 +716,7 @@ switch (cmd) {
       if (qColor && qColor !== "auto") e.quoteColor = qColor;
       if (f1(flags, "persona")) { e.customPersona = true; e.stats ||= []; e.traitGroups ||= []; e.traits ||= []; }
       const at = f1(flags, "at");
-      if (at) ensureStayRoutine(e, resolve(w, "loc:" + at).id);
+      if (at) { const loc = resolve(w, "loc:" + at); ensureStayRoutine(e, loc.id, loc.name); }
       (w.entities ||= []).push(e);
     });
     break;
@@ -831,7 +879,7 @@ switch (cmd) {
         e.routines = (e.routines || []).filter((r) => !String(r.id).startsWith("rt-place-"));
         return;
       }
-      ensureStayRoutine(e, resolve(w, "loc:" + at).id);
+      ensureStayRoutine(e, resolve(w, "loc:" + at).id, resolve(w, "loc:" + at).name);
     });
     break;
   }
@@ -842,7 +890,7 @@ switch (cmd) {
         for (const id of l.entities || []) {
           const e = (w.entities || []).find((x) => x.id === id);
           if (!e) continue;
-          ensureStayRoutine(e, l.id);
+          ensureStayRoutine(e, l.id, l.name);
           moved++;
         }
         if (!flags["keep-legacy"]) delete l.entities;
@@ -875,6 +923,24 @@ switch (cmd) {
       const top = Math.max(...th);
       const ceiling = s.thresholdUnit === "raw" ? s.max : 100;
       if (top < ceiling) warns.push(`stat ${s.id}: descriptor coverage gap above ${top} (top of range is ${ceiling})`);
+    }
+    // stats: duplicate descriptor thresholds, uncovered starting values, percentage bounds.
+    // With thresholdUnit "percent", descriptor thresholds are percentages OF MAX, so the
+    // effective ceiling is max*top/100; the app's stat-percentage-bounds rule keys on
+    // type "percentage" (not thresholdUnit) and expects min 0 / max 100 there.
+    for (const s of allStats(w)) {
+      const seenTh = new Set();
+      for (const d of s.descriptors || []) {
+        if (seenTh.has(d.threshold)) warns.push(`stat ${s.id}: duplicate descriptor threshold ${d.threshold} ("${d.description}")`);
+        seenTh.add(d.threshold);
+      }
+      const th = (s.descriptors || []).map((d) => d.threshold);
+      if (th.length) {
+        const top = Math.max(...th);
+        const effTop = s.thresholdUnit === "percent" ? (s.max ?? 100) * top / 100 : top;
+        if (s.starting > effTop) warns.push(`stat ${s.id}: starting value ${s.starting} sits above the top descriptor (effective ${effTop}) - the start has no descriptor`);
+      }
+      if (String(s.type || "").toLowerCase() === "percentage" && (s.min !== 0 || s.max !== 100)) warns.push(`stat ${s.id}: type percentage but min/max are ${s.min}/${s.max} (the app expects 0/100)`);
     }
     // trait groups
     for (const g of (p?.traitGroups || [])) {
@@ -930,7 +996,8 @@ switch (cmd) {
     for (const su of w.statUpdates || []) {
       if (!(su.stats || []).length) warns.push(`statUpdate ${su.id} touches no stats`);
       for (const n of su.stats || []) {
-        if (allNames.has(n) && !topNames.has(n)) warns.push(`statUpdate ${su.id} targets persona stat "${n}" - the app's stat-update resolver reads top-level stats only; drive it from systemPrompt or promote the stat`);
+        if (!allNames.has(n)) warns.push(`statUpdate ${su.id} targets unknown stat "${n}" (no stat with that name exists)`);
+        else if (!topNames.has(n)) warns.push(`statUpdate ${su.id} targets persona stat "${n}" - the app's stat-update resolver reads top-level stats only; drive it from systemPrompt or promote the stat`);
       }
     }
     // dictionary keyword substrings (app rule dictionary-keyword-substring)
@@ -951,6 +1018,16 @@ switch (cmd) {
       }
     }
     if (pairs.length) warns.push(`dictionary-keyword-substring: ${pairs.length} keyword(s) are substrings of another entry's keyword (one match activates both): ` + pairs.slice(0, 8).map(([a, b2, ka, kb]) => `${a}:${ka} ~ ${b2}:${kb}`).join(", ") + (pairs.length > 8 ? ` (+${pairs.length - 8} more)` : ""));
+    // dictionary: invalid regexes, disabled books
+    for (const d of w.dictionaries || []) {
+      if (d.enabled === false) infos.push(`dictionary ${d.id} (${d.name}) is disabled - none of its entries fire`);
+      for (const en of d.entries || []) {
+        if (!en.useRegex) continue;
+        for (const k of en.key || []) {
+          try { new RegExp(String(k), en.caseSensitive ? "" : "i"); } catch { warns.push(`dictionary entry ${en.id}: keyword "${k}" is not a valid regex`); }
+        }
+      }
+    }
     // placeholders / openings / systemPrompt
     for (const ph of w.placeholders || []) if ((ph.values || []).length < 3) warns.push(`placeholder ${ph.id} has <3 values`);
     const corpus = [
@@ -969,6 +1046,33 @@ switch (cmd) {
     }
     for (const o of w.worldOverview.openings || []) if (w.worldOverview.openingWeights?.[o.id] === 0) warns.push(`opening ${o.id} has weight 0`);
     if ((w.worldOverview.systemPrompt || "").length < 400) warns.push("systemPrompt under 400 chars");
+    if (!(w.worldOverview.readme || "").trim() && !(w.worldOverview.introReadme || "").trim()) infos.push("world has no readme/introReadme - players get no onboarding text");
+    // weather: only the app's known kinds are allowed
+    const wx = w.worldOverview.weather;
+    if (wx && typeof wx === "object") {
+      const bad = [wx.defaultWeather, ...(w.worldOverview.openings || []).map((o) => o.weather)].filter((x) => x && !WEATHER_KINDS.includes(x));
+      if (bad.length) warns.push(`weather: unknown kind(s) ${[...new Set(bad)].join(", ")} (allowed: ${WEATHER_KINDS.join(", ")})`);
+    }
+    // placeholder chips in prose must reference existing placeholders (app rule chip-unknown-placeholder);
+    // placeholders may be world-level, entity-owned, or dictionary-owned
+    const phIds = new Set([
+      ...(w.placeholders || []).map((ph) => ph.id),
+      ...(w.entities || []).flatMap((e) => (e.placeholders || []).map((ph) => ph.id)),
+      ...(w.dictionaries || []).flatMap((d) => (d.placeholders || []).map((ph) => ph.id)),
+      ...(w.items || []).flatMap((it) => (it.placeholders || []).map((ph) => ph.id)),
+    ]);
+    const chipTexts = [
+      w.worldOverview.systemPrompt, w.worldOverview.description, w.worldOverview.readme, w.worldOverview.introReadme,
+      ...(w.worldOverview.openings || []).map((o) => o.text),
+      ...(w.locations || []).flatMap((l) => [l.playerDescription, l.aiDescription, l.aiSummary]),
+      ...(w.entities || []).flatMap((e) => [e.playerDescription, e.aiDescription, e.aiSummary]),
+      ...(w.connections || []).flatMap((c) => [c.aToB?.hint, c.bToA?.hint]),
+      ...(w.dictionaries || []).flatMap((d) => (d.entries || []).flatMap((en) => [en.value, en.name])),
+      ...(w.statUpdates || []).map((s) => s.prompt),
+    ].filter(Boolean).join("\n");
+    const chipMisses = new Set();
+    for (const m of chipTexts.matchAll(CHIP_RE)) if (!phIds.has(m[1])) chipMisses.add(m[1]);
+    if (chipMisses.size) warns.push(`chip-unknown-placeholder: prose references {{ph:...}} chips for ${chipMisses.size} unknown placeholder(s): ${[...chipMisses].slice(0, 5).join(", ")}`);
     const tagSeen = new Map();
     for (const n of [...(w.locations || []), ...(w.entities || [])]) {
       if (!n.imageTags) continue;

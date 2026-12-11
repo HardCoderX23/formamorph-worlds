@@ -349,10 +349,13 @@ test("place assigns and removes entity placement; lint mirrors app rules", () =>
   run("place", file, "ent:npc", "--at", "loc-start");
   const ent = w().entities.find((e) => e.id === "npc");
   assert.equal(ent.routines.length, 1);
-  // canonical shape: schedule lives on the start, never on the routine
+  // canonical shape: schedule lives on the start, never on the routine;
+  // name and weight are read unguarded by the app's presence UI
   const start = ent.routines[0].starts[0];
   assert.equal(start.place, "loc-start");
   assert.equal(start.schedule[0].action.place, "loc-start");
+  assert.equal(typeof ent.routines[0].name, "string");
+  assert.equal(start.weight, 1);
   assert.equal(ent.routines[0].schedule, undefined);
   assert.equal(run("validate", file).code, 0);
   r = run("lint", file);
@@ -361,6 +364,57 @@ test("place assigns and removes entity placement; lint mirrors app rules", () =>
   run("place", file, "ent:npc", "--remove");
   assert.equal((w().entities.find((e) => e.id === "npc").routines || []).length, 0);
   assert.match(run("lint", file).out, /placed in no location/);
+});
+
+test("lint covers story-support rules: chips, regexes, thresholds, weather, bounds", () => {
+  const { file, w } = tmpWorld();
+  // unknown placeholder chip in prose
+  run("edit", file, "overview", "--set", "systemPrompt=Follow the {{ph:nope-1:world:x}} marker.");
+  // invalid regex entry
+  run("add-dict", file, "--id", "dk", "--name", "DK");
+  run("add-entry", file, "--dict", "dk", "--id", "e1", "--name", "A", "--keys", "[unclosed", "--value", "x");
+  const dr = w();
+  dr.dictionaries.find((d) => d.id === "dk").entries.find((e) => e.id === "e1").useRegex = true;
+  writeWorld(file, dr);
+  // duplicate descriptor threshold + start above top descriptor
+  const d = w();
+  d.stats.push({ id: "st1", name: "St1", type: "number", description: "", min: 0, max: 100, value: 10, starting: 10, regen: 0, thresholdUnit: "percent", descriptors: [{ id: "d1", threshold: 50, description: "Mid" }] });
+  d.stats[0].descriptors.push({ id: "dup", threshold: 50, description: "Same band" });
+  d.stats[0].starting = 200;
+  writeWorld(file, d);
+  const out = run("lint", file).out;
+  assert.match(out, /chip-unknown-placeholder.*nope-1/);
+  assert.match(out, /not a valid regex/);
+  assert.match(out, /duplicate descriptor threshold/);
+  assert.match(out, /starting value 200 sits above the top descriptor/);
+});
+
+test("validate requires the six app-mandatory collections and flags unknown top-level fields", () => {
+  const { file, w } = tmpWorld();
+  const d = w();
+  delete d.statUpdates;
+  d.worldOverview.weather = { defaultWeather: "tornado" };
+  writeWorld(file, d);
+  let r = run("validate", file);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /required top-level field missing: statUpdates/);
+  const d2 = w();
+  d2.worldOverview.weather = { defaultWeather: "tornado" };
+  d2.bodys = [{ id: "b1" }]; // typo of "bodies"
+  writeWorld(file, d2);
+  r = run("validate", file);
+  assert.match(r.out + r.err, /unknown top-level field\(s\): bodys/);
+});
+
+test("validate rejects trait-group minPicks above maxPicks", () => {
+  const { file, w } = tmpWorld();
+  const d = w();
+  const p = d.entities.find((e) => e.customPersona);
+  (p.traitGroups ||= []).push({ id: "tg-bad", name: "Bad", minPicks: 3, maxPicks: 1 });
+  writeWorld(file, d);
+  const r = run("validate", file);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /minPicks 3 above maxPicks 1/);
 });
 
 test("quoteColor round-trips and unknown swatches warn", () => {
@@ -378,11 +432,23 @@ test("quoteColor round-trips and unknown swatches warn", () => {
 test("validate rejects starts without a schedule array", () => {
   const { file, w } = tmpWorld();
   const d = w();
-  d.entities[0].routines = [{ id: "r1", starts: [{ id: "s1", place: "loc-start" }] }];
+  d.entities[0].routines = [{ id: "r1", name: "R", starts: [{ id: "s1", place: "loc-start", weight: 1 }] }];
   writeWorld(file, d);
   const r = run("validate", file);
   assert.equal(r.code, 1);
   assert.match(r.err, /schedule must be an array/);
+  const d2 = w();
+  d2.entities[0].routines = [{ id: "r1", starts: [{ id: "s1", place: "loc-start", schedule: [] }] }];
+  writeWorld(file, d2);
+  const r2 = run("validate", file);
+  assert.equal(r2.code, 1);
+  assert.match(r2.err, /name must be a string/);
+  const d3 = w();
+  d3.entities[0].routines = [{ id: "r1", name: "R", starts: [{ id: "s1", place: "loc-start", schedule: [] }] }];
+  writeWorld(file, d3);
+  const r3 = run("validate", file);
+  assert.equal(r3.code, 1);
+  assert.match(r3.err, /weight must be a number/);
 });
 
 test("migrate-placement moves locations[].entities intent into entity routines", () => {

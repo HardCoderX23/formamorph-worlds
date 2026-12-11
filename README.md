@@ -72,7 +72,9 @@ fmworld validate myworld.json --verbose
 | Images | `gen` (ComfyUI), `embed` (compress + data-URLs), `pick` (reorder displayed image) |
 
 Selectors address every node type: `overview stat: loc: ent: dict: entry: trait: group:
-opening: update: conn: placeholder: phval:`.
+opening: update: conn: placeholder: phval:` plus the remaining schema collections
+(`statgrp: entgrp: phgrp: script: tool: item: itemgrp: slot: body: placement:
+currency: effect: effectgrp: option:`).
 
 Full usage: `fmworld --help`, `SKILL.md` (agent workflow), `reference/FORMAT.md` (schema).
 

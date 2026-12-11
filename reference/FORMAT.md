@@ -7,8 +7,16 @@ JSON object, imported from the main menu.
 
 ## Top-level keys
 
-`version` · `worldOverview` · `stats` · `locations` · `connections` · `entities` ·
-`traits` · `traitGroups` · `statUpdates` · `dictionaries` · `placeholders` · (`id` optional)
+Required on import (the app refuses a world missing any of these six): `worldOverview` ·
+`stats` · `locations` · `entities` · `traits` · `statUpdates`.
+
+The full schema is 24 collections; the app silently drops anything else (typos vanish
+on save): `version` · `worldOverview` · `stats` · `statGroups` · `locations` ·
+`connections` · `entities` · `entityGroups` · `traits` · `traitGroups` · `statUpdates` ·
+`dictionaries` · `placeholders` · `placeholderGroups` · `scripts` · `tools` · `items` ·
+`itemGroups` · `slots` · `bodies` · `placements` · `currencies` · `effects` ·
+`effectGroups` · `options` · (`id` optional). `fmworld validate` errors on a missing
+required field and warns on unknown top-level fields.
 
 ## worldOverview
 
@@ -108,15 +116,38 @@ traitGroups?, routines?, locations?, onMap?, knownIn?, knownInPlaces?, quoteColo
   violet, rose, ocean, gold, lime, indigo, red, coral, brown, olive, emerald, teal,
   sky, blue, plum, magenta, pink, slate` (the 20-swatch app palette); **Auto** means
   the field is omitted and the app assigns one deterministically by entity index.
+
+## Placeholder chips
+
+Prose (descriptions, hints, dictionary values, stat-update prompts, openings,
+systemPrompt) references placeholders with chips of the form
+`{{ph:<placeholderId>:<scope>:<valueId>}}` (`{{char}}`/`{{user}}` are name macros).
+The referenced placeholder may live at world level, on an entity, on a dictionary, or
+on an item — `fmworld lint` accepts all four owners and flags chips whose id resolves
+nowhere (app rule `chip-unknown-placeholder`).
+
+## Stats: units and bounds
+
+- `type: "percentage"` stats must carry `min: 0, max: 100` (app rule
+  `stat-percentage-bounds`).
+- With `thresholdUnit: "percent"`, descriptor thresholds are percentages **of max**,
+  not raw values: a stat with `max: 200` and a top threshold of 100 covers up to 200.
+  Compare starting values against `max * top / 100`, never against the raw threshold.
+- `worldOverview.weather` may set `defaultWeather` and per-opening `weather`; allowed
+  kinds: `clear, rain, snow, storm, blizzard, hail, fog, sandstorm, ashfall,
+  fallingLeaves, brightSun`.
 - **Placement is entity-side, not location-side.** For `kind: unique|generic`
   entities the app derives presence from `routines[]`: each routine is
-  `{id, name?, starts[]}`, each start is `{id, place, weight?, schedule[]}` and each
+  `{id, name, starts[]}`, each start is `{id, place, weight, schedule[]}` and each
   schedule row is `{id, action:{kind, place|places|stops}}` with `action.kind` one of
   `stay`, `wander`, `patrol`, `away`. `traversable[]` (location ids, unique entities
   only) adds pass-through presence. **The schedule lives on the start, not on the
   routine** — the app's bench reads `starts[].schedule` unguarded, so a start missing
   that array crashes the editor with `Cannot read properties of undefined
-  (reading 'flatMap')` while opening the world. Entities of other kinds read the
+  (reading 'flatMap')` while opening the world. Two more unguarded reads crash the
+  editor on multi-routine entities: `routine.name` (`.charAt(0)` in the presence
+  reasons UI) and `start.weight` (routine weights are summed). Every routine needs a
+  string `name` and every start a numeric `weight`. Entities of other kinds read the
   entity's `locations[]` array instead. `knownIn`/`knownInPlaces` only control what
   the AI receives while the entity is not present; they never place it.
 - `locations[].entities` is **not** an app field — the app ignores it, so placement
