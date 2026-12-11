@@ -35,9 +35,10 @@ half-broken by a tool run.
 git clone https://github.com/HardCoderX23/formamorph-worlds.git ~/.pi/agent/skills/formamorph-worlds
 ```
 
-**As a plain CLI** (no dependencies, Node >= 18):
+**As a plain CLI** (Node >= 18; one runtime dependency, `yaml`):
 
 ```bash
+npm install            # installs the yaml dependency
 node tools/fmworld.mjs --help
 # or, for a global `fmworld`:
 npm install -g .
@@ -104,7 +105,8 @@ settings and where each came from.
 ## Development
 
 ```bash
-npm test        # node --test tests/*.mjs  (no dependencies)
+npm install     # one-time: installs the yaml dependency
+npm test        # node --test tests/*.mjs
 ```
 
 CI runs the suite on Node 20 / 22 / 24 via GitHub Actions (`.github/workflows/ci.yml`).
