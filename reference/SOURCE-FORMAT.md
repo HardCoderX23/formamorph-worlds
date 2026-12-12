@@ -111,6 +111,8 @@ order matches the original exactly.
 
 ## Privacy
 
-World sources carry the same content as the compiled world. Keep the source tree in
-a **private** repo (the work area's `sources/<world>/src/`); the compiled JSON in a
-public submodule is the only artifact that ships. The tooling itself is content-free.
+World sources carry the same content as the compiled world, so per owner directive
+2026-12-12 they ship in the SAME public repo: `worlds/<world>/src/` +
+`worlds/<world>/build.yaml` (the compiled JSON lives beside them). The private
+provenance sidecars (`sources/<world>/sidecars/` in the work area) are the only
+part that stays private. The tooling itself is content-free.

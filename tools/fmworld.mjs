@@ -710,8 +710,10 @@ function mutateDict(fn) {
 
 // ---------- world sources (split / compile) ----------
 // Owner ruling 2026-12-11 (world-source-compile-tooling, D1-D6 all A): world
-// content is authored as small YAML source files under sources/<world>/src/ and
-// compiled into the single world JSON the app imports. Round-trip gate:
+// content is authored as small YAML source files under worlds/<world>/src/ and
+// compiled into the single world JSON the app imports. (Owner directive
+// 2026-12-12 moved the source tree from the private meta-repo sources/<world>/src/
+// into the public world repo; private provenance sidecars stay in the meta repo.) Round-trip gate:
 // split -> compile reproduces the input world BYTE-IDENTICALLY. Media is
 // reference-by-path in the sources (base64 stays OUT of diffable files) and
 // inlined at compile via the embed flow. Key order is preserved everywhere
