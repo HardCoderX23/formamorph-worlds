@@ -290,3 +290,31 @@ with `fmworld validate` before importing.
   where the player can act, refuse, negotiate, or escalate."
 - Content boundaries: read the player's creation picks and treat them as hard rules.
 - Depth: match the player's lead on tone and depth; state it once, plainly.
+## Embedded-readme standard (authoring)
+
+Every shipped world's two user-facing readmes - `worldOverview.readme` and
+`worldOverview.introReadme` - must (owner directive 2026-12-11):
+
+1. **Both present.** No world ships without both readmes.
+2. **Arcadia-style format.** `## SECTION` headers with `- ` bullets; fixed
+   opening lines - `readme` opens "Please read this readme to familiarize
+   yourself with how this world works.", `introReadme` opens "## READ ME"
+   then "Take a moment to create your character.".
+3. **REPOS section with public links.** Both readmes carry the public worlds
+   repo link and the tooling repo link.
+4. **Evangelism CTA** (owner-locked template): "Enjoying this world? Star or
+   fork the repos, share it, or author your own with the public tooling."
+   Substituting the world name ("Enjoying Softlock? ...") is allowed.
+
+Plain-language clause (same owner directive): all user-facing strings -
+readmes, lead-ins, option/trait/origin names and descriptors, persona
+descriptions, element-gate labels - read the way people speak: no jargon or
+system-speak, no unexplained stat-mechanic vocabulary, no model names, no
+poetic constructions nobody speaks, plain size/quality words on descriptor
+scales, variety across creation options, and authored prose scanned for LLM
+tic words, punctuation, and behaviors (strip-ai-tells is the reference
+pattern).
+
+Enforcement note: the CHECK lives in the private fleet lint tooling
+(warning-level now, escalating to a ship-gate error if debt ships), not in
+this skill; this section is the authoring instruction.
