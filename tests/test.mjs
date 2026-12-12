@@ -328,6 +328,23 @@ test("lint flags thin structure without failing", () => {
   assert.equal(run("lint", file, "--strict").code, 1);
 });
 
+test("lint flags missing playerDescription and entity-less locations (app rule parity)", () => {
+  const { file } = tmpWorld();
+  // scaffold: pc-player is customPersona with no playerDescription, and loc-start
+  // is referenced by no non-persona entity -> both app lint classes fire as infos
+  const out = run("lint", file).out;
+  assert.match(out, /info: entity pc-player \(Player\) has no playerDescription/);
+  assert.match(out, /info: location loc-start \(Starting Location\) contains no entities/);
+  // placing a non-persona entity clears the location class (customPersona placements
+  // do NOT count toward "contains entities", mirroring the app's rule)
+  run("add-ent", file, "--id", "npc", "--name", "NPC", "--type", "Person");
+  assert.equal(run("place", file, "ent:npc", "--at", "loc-start").code, 0);
+  const out2 = run("lint", file).out;
+  assert.doesNotMatch(out2, /location loc-start \(Starting Location\) contains no entities/);
+  // the playerDescription class is per-entity and survives the placement
+  assert.match(out2, /info: entity pc-player \(Player\) has no playerDescription/);
+});
+
 test("lint flags alias shapes and unused placeholders", () => {
   const { file } = tmpWorld();
   run("add-ent", file, "--id", "n2", "--name", "Gate Guard", "--aliases", "the gate guard,best friend");

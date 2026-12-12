@@ -1266,6 +1266,11 @@ switch (cmd) {
       if (!e.imageTags) warns.push(`entity ${e.id} has no imageTags`);
       if (e.quoteColor && !QUOTE_COLORS.includes(e.quoteColor)) warns.push(`entity ${e.id}: quoteColor "${e.quoteColor}" is not an app swatch (${QUOTE_COLORS.join(", ")}); Auto = omit the field`);
       if (!e.customPersona && !e.aiSummary) infos.push(`entity ${e.id} has no aiSummary`);
+      // app rule entity-missing-player-description (severity info): the
+      // player-facing description is empty. Broader than the app's predicate
+      // (which also requires a non-empty aiDescription); flagging all empties
+      // is the authoring-lint intent - the owner's panel missed these.
+      if (!(e.playerDescription || "").trim()) infos.push(`entity ${e.id} (${e.name}) has no playerDescription - the player-facing description is empty (app rule entity-missing-player-description)`);
       if (!e.customPersona) {
         const { places, presence } = entityPresence(w, e);
         for (const p of places) presenceByLoc.add(p);
