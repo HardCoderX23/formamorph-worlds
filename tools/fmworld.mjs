@@ -1445,6 +1445,8 @@ switch (cmd) {
     console.log(warns.length ? warns.map((x) => "warn: " + x).join("\n") : "lint: no warnings");
     for (const x of infos) console.log("info: " + x);
     if (flags.strict && (warns.length || infos.length)) process.exit(1);
+    // CI / handoff gate: fail on warnings only; infos stay for triage in reports
+    if (flags["fail-on-warns"] && warns.length) process.exit(1);
     break;
   }
   case "refs": {

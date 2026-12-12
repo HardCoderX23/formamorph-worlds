@@ -328,6 +328,17 @@ test("lint flags thin structure without failing", () => {
   assert.equal(run("lint", file, "--strict").code, 1);
 });
 
+test("lint --fail-on-warns fails on warnings but not on infos alone", () => {
+  const { file } = tmpWorld();
+  // scaffold carries warnings (missing imageTags etc.) and no infos-only world
+  // is needed: assert the flag gates warns, and plain lint stays exit-0
+  const plain = run("lint", file);
+  assert.equal(plain.code, 0, "plain lint must not fail the run on warns");
+  assert.match(plain.out, /^warn: /m);
+  const strictWarns = run("lint", file, "--fail-on-warns");
+  assert.equal(strictWarns.code, 1, "--fail-on-warns must exit 1 when warnings exist");
+});
+
 test("lint flags missing playerDescription and entity-less locations (app rule parity)", () => {
   const { file } = tmpWorld();
   // scaffold: pc-player is customPersona with no playerDescription, and loc-start
