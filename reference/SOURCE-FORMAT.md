@@ -83,6 +83,11 @@ order matches the original exactly.
   strings (`images/<nodeId>-<i>.webp`); `worldOverview.thumbnail` holds a path
   (`images/thumbnail.webp`) or `null`. `compile` inlines each referenced file into
   the `data:image/webp;base64,...` URL the app expects.
+- **Extra entry fields ride through.** An image entry may carry provenance fields
+  beyond `data` (e.g. `tags`, `usage`, `sourceSha`). `split` keeps them as
+  `{src: <path>, ...extras}` (no base64 in sources); `compile` re-inlines to
+  `{data, ...extras}` in that key order, so `split -> compile` stays
+  byte-identical and the fields survive the round trip.
 - **Array order is preserved** by `index.yaml` in each folder collection (world
   arrays are narrative-ordered, not alphabetical).
 

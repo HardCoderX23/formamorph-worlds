@@ -758,7 +758,9 @@ function inlineImageRef(img, srcdir) {
   if (typeof img === "string") return { data: inlineImageFile(join(srcdir, img)) };
   if (img && typeof img === "object" && typeof img.src === "string") {
     const { src, ...rest } = img;
-    return { ...rest, data: inlineImageFile(join(srcdir, src)) };
+    // data first, then provenance extras in source order: compiled-json key
+    // order is {data, ...extras}, so split->compile stays byte-identical
+    return { data: inlineImageFile(join(srcdir, src)), ...rest };
   }
   return img;
 }
@@ -794,10 +796,16 @@ function splitWorld(w, srcdir) {
     arr.forEach((node, i) => {
       const nc = structuredClone(node);
       if (Array.isArray(nc.images)) {
-        nc.images = nc.images.map((img, j) =>
-          img && typeof img === "object" && isDataImage(img.data)
-            ? extractImageDataUrl(img.data, srcdir, `${node.id}-${j}`)
-            : img);
+        // extra entry fields (tags/usage/sourceSha + future provenance) ride
+        // through split as {src, ...extras}; bare entries stay bare paths
+        nc.images = nc.images.map((img, j) => {
+          if (img && typeof img === "object" && isDataImage(img.data)) {
+            const rel = extractImageDataUrl(img.data, srcdir, `${node.id}-${j}`);
+            const { data, ...extras } = img;
+            return Object.keys(extras).length ? { src: rel, ...extras } : rel;
+          }
+          return img;
+        });
       }
       writeFileSync(join(srcdir, coll, `${node.id}.yaml`), yamlDump(nc));
     });
